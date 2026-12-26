@@ -1,0 +1,40 @@
+name: CI — CPU Smoke & Z3 Proofs
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-verify:
+    name: CPU Smoke Tests & Z3 Correctness Suite (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install CPU-only PyTorch and subfp4 test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[proofs,dev]"
+
+      - name: Run CPU smoke test suite
+        run: pytest tests/test_cpu_smoke.py -v
+
+      - name: Run 16/16 Z3 SMT + NumPy codebook correctness suite
+        run: python -m subfp4.z3_proofs --no-save

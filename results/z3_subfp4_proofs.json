@@ -1,0 +1,248 @@
+{
+  "z3_version": "5.5.0",
+  "total_theorems": 16,
+  "proved_count": 16,
+  "bugs_caught_count": 16,
+  "all_passed": true,
+  "total_ms": 12046.0,
+  "results": [
+    {
+      "theorem_id": "T1_trifp4_pack_unpack",
+      "title": "TriFP4 BitVec(32) Exhaustive 3^16 Pack/Unpack -> Exact OCP E2M1 + Zero Cross-Talk",
+      "status": "PROVED (UNSAT)",
+      "solve_ms": 66.78,
+      "details": "Proved across all 3^16 ternary 16-tuples: W+W==W<<1, exact E2M1 {0x0,0x2,0xA}, zero cross-talk, Q2_0 fallback.",
+      "bug_name": "1-bit shift bug: `(W >> 1) & 0xAAAAAAAA` instead of `(W + W) & 0xAAAAAAAA`",
+      "bug_caught": true,
+      "bug_ms": 2.42,
+      "bug_counterexample": {
+        "t_0": "0",
+        "t_1": "-1",
+        "t_10": "0",
+        "t_11": "1",
+        "t_12": "-1",
+        "t_13": "0"
+      }
+    },
+    {
+      "theorem_id": "T2_scale_group_gs128",
+      "title": "GS=128 Scale Alignment across MXFP4 (4x32) & NVFP4 (8x16) Sub-Blocks + Algebraic Exactness",
+      "status": "PROVED (UNSAT)",
+      "solve_ms": 1.87,
+      "details": "Proved `(k//32)//4 == (k//16)//8 == k//128`, zero OOB across all 6 real shapes, and distributive exactness.",
+      "bug_name": "Wrong NVFP4 sub-block divisor `(k // 16) // 4` instead of `(k // 16) // 8`",
+      "bug_caught": true,
+      "bug_ms": 0.8,
+      "bug_counterexample": {
+        "K": "2560",
+        "k": "64"
+      }
+    },
+    {
+      "theorem_id": "T3_tile_bijection_zero_oob",
+      "title": "Coalesced uint4 & Split-K Tile Bijection + Zero-OOB across All Real Shapes",
+      "status": "PROVED (UNSAT)",
+      "solve_ms": 22.51,
+      "details": "Proved full bijection (injective + surjective), zero write-write races, zero OOB across all 6 real shapes.",
+      "bug_name": "Wrong uint4 row stride `K / 32` instead of `K / 64` causing OOB read on 13824x2560",
+      "bug_caught": true,
+      "bug_ms": 0.55,
+      "bug_counterexample": {
+        "K": "2560",
+        "N": "13824",
+        "n": "6912",
+        "g": "0"
+      }
+    },
+    {
+      "theorem_id": "T4_smem_xor_swizzle",
+      "title": "SMEM 128B-Tile XOR Swizzle Bank-Conflict Freedom (0-Conflict Row & Col Access)",
+      "status": "PROVED (UNSAT)",
+      "solve_ms": 0.89,
+      "details": "Proved 0 bank conflicts for 128-bit STS.128/LDS.128 wavefronts across fixed-col and fixed-row + XOR involution.",
+      "bug_name": "Unswizzled 128B-stride SMEM tile causes 8-way bank conflict across rows",
+      "bug_caught": true,
+      "bug_ms": 0.66,
+      "bug_counterexample": {
+        "c": "0",
+        "r2": "0",
+        "r1": "7"
+      }
+    },
+    {
+      "theorem_id": "T5_sm120_a8_f8f6f4_unpack",
+      "title": "SM120 TriFP4-A8 `f8f6f4.m16n8k32` E2M3-Aligned 0x28282828 4-Shift Unpack (3^16)",
+      "status": "PROVED (UNSAT)",
+      "solve_ms": 38.44,
+      "details": "Proved across all 3^16 ternary 16-tuples: disjoint {7,5},{6,4},{3,1},{2,0} -> exact E2M3 {0x00,0x08,0x28}.",
+      "bug_name": "1-bit shift bug: `(W << 1) & 0x28282828` instead of `(W << 2) & 0x28282828`",
+      "bug_caught": true,
+      "bug_ms": 2.91,
+      "bug_counterexample": {
+        "t_0": "1",
+        "t_1": "1",
+        "t_10": "0",
+        "t_11": "0",
+        "t_12": "1",
+        "t_13": "1"
+      }
+    },
+    {
+      "theorem_id": "T6_bifp4_a4_e2m1_pack_unpack",
+      "title": "BiFP4-A4 Exhaustive 2^32 BitVec(32) -> 4x OCP E2M1 + Zero Cross-Talk + Q1_0 Equivalence",
+      "status": "PROVED (UNSAT)",
+      "solve_ms": 12.19,
+      "details": "Proved across ALL 2^32 = 4,294,967,296 uint32 words: r_k = ((W << k) & 0x88888888) | 0x22222222 unpacks 32 binary {-1,+1} weights into 4x8 exact OCP E2M1 nibbles {0xA, 0x2} with zero cross-talk, exact GGUF Q1_0 (~W) equivalence, and exact GS=128 / uint4 alignment.",
+      "bug_name": "Shift direction bug: `((W >> 1) & 0x88888888) | 0x22222222` instead of `(W << 1)` for group 1",
+      "bug_caught": true,
+      "bug_ms": 1.31,
+      "bug_counterexample": {
+        "W": "1359024144",
+        "W_hex": "0x51011010"
+      }
+    },
+    {
+      "theorem_id": "T7_bifp4_a8_e2m3_pack_unpack",
+      "title": "BiFP4-A8 Exhaustive 2^32 BitVec(32) -> 8x SM120 E2M3 + Zero Byte-Boundary Cross-Talk",
+      "status": "PROVED (UNSAT)",
+      "solve_ms": 11.76,
+      "details": "Proved across ALL 2^32 = 4,294,967,296 uint32 words: 8 shifts (>>2..<<5) & 0x20202020 | 0x08080808 unpack 32 binary weights into 8x4 exact sm_120a E2M3-aligned bytes {0x08=+1, 0x28=-1} with zero byte-boundary or inter-group cross-talk.",
+      "bug_name": "Byte-boundary leak bug: `((W << 6) & 0x20202020) | 0x08080808` instead of `(W << 5)` for group 7",
+      "bug_caught": true,
+      "bug_ms": 1.02,
+      "bug_counterexample": {
+        "W": "8421505",
+        "W_hex": "0x808081"
+      }
+    },
+    {
+      "theorem_id": "T8_bifp4_moe_align_and_index_safety",
+      "title": "Fused BiFP4 MoE Tight Routing Tile Bound & Contiguous Expert Buffer Bijection",
+      "status": "PROVED (UNSAT)",
+      "solve_ms": 9.55,
+      "details": "Universally proved exact worst-case padded block count A_max + floor((M - A_max) / T) for ALL E >= 1, M >= 0, T in {8,16,32,64} via Z3 inductive lemmas AND proved strict injectivity + zero OOB for contiguous [E, N/64, num_k256, 4, 32] uint4 indexing across 1.46B/405M & 7.46B/1.82B MoE.",
+      "bug_name": "Naive unfragmented tile bound `ceil(M / T)` overflows routing buffer under multi-expert scatter",
+      "bug_caught": true,
+      "bug_ms": 1.23,
+      "bug_counterexample": {
+        "cb_6": "31",
+        "cb_0": "0",
+        "cb_5": "0",
+        "cb_2": "0",
+        "cb_3": "0",
+        "cb_1": "1",
+        "cb_7": "0",
+        "cb_4": "0"
+      }
+    },
+    {
+      "theorem_id": "T9_trifp4_moe_align_and_index_safety",
+      "title": "Fused TriFP4 MoE SIMD Unpack, Tile Bound & Dual-Arch Expert Index Bijection",
+      "status": "PROVED (UNSAT)",
+      "solve_ms": 23.14,
+      "details": "Proved 4-byte SIMD branchless ternary unpack `nz ^ (ng * 0xFE)` == `(ng * 0xFE) + nz` exact across all valid ternary codes with zero byte carry bleed; universally proved tight routing tile bound A_max + floor((M - A_max)/T) for ALL T in {8,16,32,64,128,256}; AND proved strict injectivity + zero cross-expert OOB for BOTH sm_120a [E,N/64,K/128,4,32] and sm_103a [E,N/128,K/128,2,128] across GLM-5.3-Flash 320B (E=288), Maple-20B-A1B (E=256), and 7.46B MoE (E=32).",
+      "bug_name": "DP4A ternary multiplier bug: `nz ^ (ng * 0xFF)` decodes -1 as 0xFE (-2) instead of 0xFF (-1)",
+      "bug_caught": true,
+      "bug_ms": 0.7,
+      "bug_counterexample": {
+        "ng_b": "1",
+        "nz_b": "1"
+      }
+    },
+    {
+      "theorem_id": "E8_T1_mode0_analytical_bijection",
+      "title": "E8 Mode-0 Half-Integer Bit-Scatter & Unified 2.06 KB Zero-SFU Table Bijection (32,768/32,768)",
+      "status": "PROVED (UNSAT)",
+      "solve_ms": 9202.39,
+      "details": "Exhaustively proved via Z3 UNSAT across all 2^15 = 32,768 Mode-0 codes that both our 0-SMEM POPC bit-scatter and unified 2.06 KB zero-SFU table `t0 ^ (t1 & 0x80000000) ^ (t1 << 16)` are bit-identical, produce 8 exact OCP E2M1 nibbles in {+-0.5, +-1.5}, satisfy sum(2v) % 4 == 0, and form an exact 32,768-to-32,768 bijection onto half-integer E8 \u2229 E2M1^8.",
+      "bug_name": "Omitting POPC parity bit (`s_7 = 0`) produces non-E8 vectors (`sum(2v) % 4 != 0`)",
+      "bug_caught": true,
+      "bug_ms": 10.62,
+      "bug_counterexample": {
+        "c15_bug": "32666"
+      }
+    },
+    {
+      "theorem_id": "E8_T2_mode1_rot8_rm13_soundness",
+      "title": "E8 Mode-1 1 KB LUT + ROTL(4*r) + RM(1,3) Sign-XOR Exact D8 Closure (All 32,768 Codes)",
+      "status": "PROVED (UNSAT)",
+      "solve_ms": 453.65,
+      "details": "Proved symbolically via Z3 UNSAT for ANY D8 \u2229 E2M1^8 base word `u` and ALL 8 rotations x 16 RM(1,3) sign masks (and verified all 256 canonical 1 KB LUT entries) that `ROTL(u, (code>>2)&28) ^ rm13(code&15)` has 0 nibble bleed, flips ONLY sign bits, preserves exact |coord| permutation, and always lands in D8 \u2282 E8.",
+      "bug_name": "Wrong rotation shift `(code >> 3) & 28` instead of `(code >> 2) & 28` breaks nibble alignment",
+      "bug_caught": true,
+      "bug_ms": 7.47,
+      "bug_counterexample": {
+        "c_bug": "80"
+      }
+    },
+    {
+      "theorem_id": "E8_T3_rm13_h8_fwht_exactness",
+      "title": "RM(1,3) == +-H_8 Orthogonality, Minimum Distance d=4, & Exact O(1) FWHT Encoder",
+      "status": "PROVED (UNSAT)",
+      "solve_ms": 143.38,
+      "details": "Proved via Z3 UNSAT that the 16 RM(1,3) sign masks equal {+H_8, -H_8}, all 8 H_8 rows are mutually orthogonal (H_8 H_8^T = 8I), and every distinct pair has Hamming distance >= 4.",
+      "bug_name": "Corrupting basis `0xF0 -> 0xE0` violates minimum Hamming distance d >= 4",
+      "bug_caught": true,
+      "bug_ms": 9.21,
+      "bug_counterexample": {
+        "bb": "12",
+        "ba": "0"
+      }
+    },
+    {
+      "theorem_id": "E8_T4_blackwell_tiling_and_bpw",
+      "title": "E8 Exact Blackwell Tiling (`uint4` = 8 E8 Codes = K=64), GS=128/GS=16 Alignment & BPW",
+      "status": "PROVED (UNSAT)",
+      "solve_ms": 71.07,
+      "details": "Proved exact zero-remainder tiling across 8 Qwen3/GLM-5.3/Qwen4/DeepSeek/Llama3 shapes for E8(8), NVFP4 GS=16, sm_120 m16n8k64, and sm_103 tcgen05 K=128: exact 2.00x weight-BW cut vs NVFP4 and exact 2.0625 (GS=128 UE4M3), 2.125 (GS=128 FP16), & 2.500 (GS=16 UE4M3) bpw.",
+      "bug_name": "Non-16-bit E8 index (18 bits) breaks coalesced `uint16`/`uint4` alignment",
+      "bug_caught": true,
+      "bug_ms": 4.53,
+      "bug_counterexample": {}
+    },
+    {
+      "theorem_id": "E8_T5_exhaustive_65536_audit",
+      "title": "Exhaustive 65,536-Code Completeness, Unified 2.06 KB Bit-Identity & `+-2.5` Impossibility",
+      "status": "PROVED (UNSAT)",
+      "solve_ms": 378.64,
+      "details": "Exhaustively verified all 65,536 codes (63,073 unique exact E8 pts, 96.24% utilization): unified_2kb_mismatches=0, max_e2m1_err=0.0, bad_parity=0, bad_sum=0, has_zero=True; Z3 UNSAT proves +-2.5 has NO OCP E2M1 code.",
+      "bug_name": "Z3 confirms `+-2.5` (`val*2 == 5`) has NO OCP E2M1 encoding (UNSAT across all 16 codes)",
+      "bug_caught": true,
+      "bug_ms": 15.06,
+      "bug_counterexample": {
+        "proved_impossible": "val == +-2.5 not in OCP E2M1"
+      }
+    },
+    {
+      "theorem_id": "E8_T6_moe_align_and_index_safety",
+      "title": "Fused E8-SubFP4 MoE Tile Bound, Dual-Arch Expert Index Bijection (E=288/256/32) & RHT_128",
+      "status": "PROVED (UNSAT)",
+      "solve_ms": 275.85,
+      "details": "Universally proved MoE tile upper bound A_max + floor((M - A_max)/T) across T in {8..256}; proved strict injectivity & zero cross-expert OOB for BOTH sm_120a [E,N/64,K/128,4,32] and sm_103a [E,N/128,K/128,2,128] weights & GS=16/128 scales across GLM-5.3 (E=288), Qwen4 (E=256), Maple-20B (E=256), DeepSeek-V3 (E=256), and MoE-32 (E=32); AND proved online fused RHT_128 16-lane x 8-elem half-warp butterfly exactness & NVFP4 vec16 alignment.",
+      "bug_name": "Missing `* 2` K-half factor in sm_103a expert indexing causes `(g, h)` tile collision",
+      "bug_caught": true,
+      "bug_ms": 1.19,
+      "bug_counterexample": {
+        "e_a": "0",
+        "h_a": "1",
+        "g_b": "31",
+        "e_b": "0",
+        "h_b": "0",
+        "g_a": "30"
+      }
+    },
+    {
+      "theorem_id": "E8_T7_1kb_predicated_decoder",
+      "title": "1.0 KB Zero-SFU Zero-LDS Mode-0 (Morton+0x6996) + Algebraic RM(1,3) Mode-1 Equivalence",
+      "status": "PROVED (UNSAT)",
+      "solve_ms": 10.52,
+      "details": "Symbolically proved across ALL 2^15 Mode-0 codes and ALL 16 Mode-1 RM(1,3) sign masks: decode_e8_e2m1_1kb (0 LDS for Mode 0, 1 predicated @p ld.shared.u32 into 1.0 KB s_m1[256] for Mode 1, 0 POPC/SFU) is 100% bit-exact against canonical E8-E2M1-1KB-RM13 while cutting SMEM table size 2.06x and eliminating 75% of LDS instructions.",
+      "bug_name": "Nibble-parity LUT typo `0x6969` instead of `0x6996` breaks Mode-0 E8 even parity",
+      "bug_caught": true,
+      "bug_ms": 1.2,
+      "bug_counterexample": {
+        "c": "13427"
+      }
+    }
+  ]
+}

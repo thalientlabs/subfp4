@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "subfp4"
+version = "0.5.5"
+description = "SubFP4 v0.5.5: E8-SubFP4 (2.06 bpw, W2A8 mxf8f6f4 + E8-DSpark), TriFP4 (1.58-Bit) & BiFP4 (1-Bit) Inference Engine and vLLM Plugin for NVIDIA Blackwell"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+authors = [
+    {name = "Thalient Labs"}
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+keywords = ["blackwell", "fp4", "nvfp4", "e8-lattice", "2-bit", "1-bit", "ternary", "bitnet", "cuda", "vllm", "inference", "z3"]
+dependencies = [
+    "torch>=2.5.0",
+    "numpy>=1.24.0",
+    "safetensors>=0.4.0",
+]
+
+[project.urls]
+Homepage = "https://thalientlabs.ai"
+Documentation = "https://thalientlabs.ai/research/e8-subfp4"
+Repository = "https://github.com/ThalientLabs/subfp4"
+Issues = "https://github.com/ThalientLabs/subfp4/issues"
+Models = "https://huggingface.co/ThalientLabs"
+
+[project.optional-dependencies]
+serve = ["vllm==0.35.0", "huggingface_hub>=2.0,<3.0"]
+proofs = ["z3-solver>=4.12.0"]
+gguf = ["gguf>=0.10.0"]
+dev = ["pytest", "matplotlib"]
+
+[project.scripts]
+subfp4 = "subfp4.cli:main"
+
+[project.entry-points."vllm.general_plugins"]
+subfp4 = "subfp4.vllm_plugin:register_vllm_plugin"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["subfp4*"]
+
+[tool.setuptools.package-data]
+subfp4 = ["csrc/*.cu", "csrc/*.cuh"]

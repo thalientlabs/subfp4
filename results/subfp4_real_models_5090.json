@@ -1,0 +1,1245 @@
+{
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "package_and_vllm": {
+    "arch": "120a",
+    "pip_editable_ok": true,
+    "vllm_entry_points": [
+      "subfp4"
+    ],
+    "has_vllm_installed": false,
+    "cuda_graph_cos": {
+      "bifp4_a8": 0.999664,
+      "trifp4_a8": 0.999689
+    },
+    "dequant_bf16_max_err": {
+      "bifp4": 0.0,
+      "trifp4": 0.0
+    },
+    "vllm_plugin_tests": {
+      "bifp4": {
+        "compression_ratio": 14.22,
+        "cos_vs_fp32": 0.999666,
+        "cuda_graph_safe": true
+      },
+      "trifp4": {
+        "compression_ratio": 7.53,
+        "cos_vs_fp32": 0.997865,
+        "cuda_graph_safe": true
+      }
+    }
+  },
+  "bifp4_a8_single_barrier_upgrade": {
+    "micro": [
+      {
+        "shape": "4096x14336",
+        "B": 1,
+        "bifp4_a8_us": 16.384,
+        "nvfp4_us": 43.008,
+        "vs_nvfp4": 2.625
+      },
+      {
+        "shape": "4096x14336",
+        "B": 4,
+        "bifp4_a8_us": 16.384,
+        "nvfp4_us": 40.96,
+        "vs_nvfp4": 2.5
+      },
+      {
+        "shape": "4096x14336",
+        "B": 8,
+        "bifp4_a8_us": 18.432,
+        "nvfp4_us": 40.96,
+        "vs_nvfp4": 2.222
+      },
+      {
+        "shape": "4096x14336",
+        "B": 16,
+        "bifp4_a8_us": 24.544,
+        "nvfp4_us": 40.928,
+        "vs_nvfp4": 1.668
+      },
+      {
+        "shape": "4096x14336",
+        "B": 32,
+        "bifp4_a8_us": 36.864,
+        "nvfp4_us": 40.928,
+        "vs_nvfp4": 1.11
+      },
+      {
+        "shape": "4096x14336",
+        "B": 64,
+        "bifp4_a8_us": 71.68,
+        "nvfp4_us": 40.96,
+        "vs_nvfp4": 0.571
+      },
+      {
+        "shape": "4096x14336",
+        "B": 128,
+        "bifp4_a8_us": 94.208,
+        "nvfp4_us": 40.928,
+        "vs_nvfp4": 0.434
+      },
+      {
+        "shape": "4096x14336",
+        "B": 256,
+        "bifp4_a8_us": 153.568,
+        "nvfp4_us": 45.024,
+        "vs_nvfp4": 0.293
+      },
+      {
+        "shape": "5120x17408",
+        "B": 1,
+        "bifp4_a8_us": 18.432,
+        "nvfp4_us": 51.168,
+        "vs_nvfp4": 2.776
+      },
+      {
+        "shape": "5120x17408",
+        "B": 4,
+        "bifp4_a8_us": 18.432,
+        "nvfp4_us": 53.216,
+        "vs_nvfp4": 2.887
+      },
+      {
+        "shape": "5120x17408",
+        "B": 8,
+        "bifp4_a8_us": 20.48,
+        "nvfp4_us": 51.168,
+        "vs_nvfp4": 2.498
+      },
+      {
+        "shape": "5120x17408",
+        "B": 16,
+        "bifp4_a8_us": 28.64,
+        "nvfp4_us": 51.168,
+        "vs_nvfp4": 1.787
+      },
+      {
+        "shape": "5120x17408",
+        "B": 32,
+        "bifp4_a8_us": 43.008,
+        "nvfp4_us": 51.168,
+        "vs_nvfp4": 1.19
+      },
+      {
+        "shape": "5120x17408",
+        "B": 64,
+        "bifp4_a8_us": 88.064,
+        "nvfp4_us": 51.2,
+        "vs_nvfp4": 0.581
+      },
+      {
+        "shape": "5120x17408",
+        "B": 128,
+        "bifp4_a8_us": 118.784,
+        "nvfp4_us": 53.216,
+        "vs_nvfp4": 0.448
+      },
+      {
+        "shape": "5120x17408",
+        "B": 256,
+        "bifp4_a8_us": 192.512,
+        "nvfp4_us": 57.312,
+        "vs_nvfp4": 0.298
+      },
+      {
+        "shape": "28672x8192",
+        "B": 1,
+        "bifp4_a8_us": 30.688,
+        "nvfp4_us": 118.784,
+        "vs_nvfp4": 3.871
+      },
+      {
+        "shape": "28672x8192",
+        "B": 4,
+        "bifp4_a8_us": 32.768,
+        "nvfp4_us": 124.928,
+        "vs_nvfp4": 3.812
+      },
+      {
+        "shape": "28672x8192",
+        "B": 8,
+        "bifp4_a8_us": 32.768,
+        "nvfp4_us": 116.736,
+        "vs_nvfp4": 3.563
+      },
+      {
+        "shape": "28672x8192",
+        "B": 16,
+        "bifp4_a8_us": 45.056,
+        "nvfp4_us": 120.832,
+        "vs_nvfp4": 2.682
+      },
+      {
+        "shape": "28672x8192",
+        "B": 32,
+        "bifp4_a8_us": 73.728,
+        "nvfp4_us": 104.448,
+        "vs_nvfp4": 1.417
+      },
+      {
+        "shape": "28672x8192",
+        "B": 64,
+        "bifp4_a8_us": 135.136,
+        "nvfp4_us": 104.448,
+        "vs_nvfp4": 0.773
+      },
+      {
+        "shape": "28672x8192",
+        "B": 128,
+        "bifp4_a8_us": 229.376,
+        "nvfp4_us": 106.496,
+        "vs_nvfp4": 0.464
+      },
+      {
+        "shape": "28672x8192",
+        "B": 256,
+        "bifp4_a8_us": 368.608,
+        "nvfp4_us": 118.784,
+        "vs_nvfp4": 0.322
+      },
+      {
+        "shape": "13824x2560",
+        "B": 1,
+        "bifp4_a8_us": 12.288,
+        "nvfp4_us": 24.544,
+        "vs_nvfp4": 1.997
+      },
+      {
+        "shape": "13824x2560",
+        "B": 4,
+        "bifp4_a8_us": 12.288,
+        "nvfp4_us": 24.544,
+        "vs_nvfp4": 1.997
+      },
+      {
+        "shape": "13824x2560",
+        "B": 8,
+        "bifp4_a8_us": 12.288,
+        "nvfp4_us": 24.544,
+        "vs_nvfp4": 1.997
+      },
+      {
+        "shape": "13824x2560",
+        "B": 16,
+        "bifp4_a8_us": 16.384,
+        "nvfp4_us": 24.544,
+        "vs_nvfp4": 1.498
+      },
+      {
+        "shape": "13824x2560",
+        "B": 32,
+        "bifp4_a8_us": 24.576,
+        "nvfp4_us": 22.528,
+        "vs_nvfp4": 0.917
+      },
+      {
+        "shape": "13824x2560",
+        "B": 64,
+        "bifp4_a8_us": 36.864,
+        "nvfp4_us": 20.48,
+        "vs_nvfp4": 0.556
+      },
+      {
+        "shape": "13824x2560",
+        "B": 128,
+        "bifp4_a8_us": 51.2,
+        "nvfp4_us": 20.48,
+        "vs_nvfp4": 0.4
+      },
+      {
+        "shape": "13824x2560",
+        "B": 256,
+        "bifp4_a8_us": 77.824,
+        "nvfp4_us": 28.672,
+        "vs_nvfp4": 0.368
+      }
+    ],
+    "ncu": {
+      "bifp4_a8_k256_28672x8192_B1": {
+        "mode": "ncu_live",
+        "ok": true,
+        "kernels": [
+          {
+            "name": "bifp4_sm120_a8_kernel(...)",
+            "grid": "(448, 2, 1)",
+            "block": "(128, 1, 1)",
+            "dur_us": 32.38,
+            "sm_pct": 39.0,
+            "dram_pct": 57.9,
+            "tc_pct": 44.1,
+            "occ_pct": 41.9,
+            "l2_hit_pct": 22.0,
+            "regs_per_thread": 71,
+            "smem_bytes": 5632,
+            "bank_conflicts": 0,
+            "local_spill_ops": 0,
+            "top_stalls": [
+              [
+                "long_scoreboard(HBM/L2)",
+                51.4
+              ],
+              [
+                "wait(exec_dep)",
+                11.7
+              ],
+              [
+                "barrier(syncthreads)",
+                11.0
+              ]
+            ],
+            "diagnosis": "HBM_BANDWIDTH_BOUND"
+          }
+        ]
+      },
+      "bifp4_a8_k256_28672x65536_B1": {
+        "mode": "ncu_live",
+        "ok": true,
+        "kernels": [
+          {
+            "name": "bifp4_sm120_a8_kernel(...)",
+            "grid": "(448, 2, 1)",
+            "block": "(128, 1, 1)",
+            "dur_us": 218.56,
+            "sm_pct": 45.2,
+            "dram_pct": 69.7,
+            "tc_pct": 51.1,
+            "occ_pct": 42.5,
+            "l2_hit_pct": 9.4,
+            "regs_per_thread": 71,
+            "smem_bytes": 5632,
+            "bank_conflicts": 0,
+            "local_spill_ops": 0,
+            "top_stalls": [
+              [
+                "long_scoreboard(HBM/L2)",
+                49.3
+              ],
+              [
+                "wait(exec_dep)",
+                11.9
+              ],
+              [
+                "barrier(syncthreads)",
+                8.6
+              ]
+            ],
+            "diagnosis": "HBM_BANDWIDTH_BOUND"
+          }
+        ]
+      }
+    }
+  },
+  "llama_bench_bin": "/tmp/llama_sm120/build/bin/llama-bench",
+  "real_bonsai_8b": {
+    "model": "prism-ml/Bonsai-8B-gguf (Bonsai-8B-Q1_0.gguf)",
+    "gguf_gb": 1.159,
+    "repack_sec": 0.76,
+    "config": {
+      "L": 36,
+      "D": 4096,
+      "n_h": 32,
+      "n_kv": 8,
+      "hd": 128,
+      "Dff": 12288,
+      "V": 151669,
+      "rope_theta": 1000000.0,
+      "rms_eps": 9.999999974752427e-07
+    },
+    "llama_cpp_cuda": {
+      "raw_rows": [
+        {
+          "test": "pp512",
+          "avg_ts": 11578.39,
+          "std_ts": 5214.99
+        },
+        {
+          "test": "pp2048",
+          "avg_ts": 8384.59,
+          "std_ts": 1754.73
+        },
+        {
+          "test": "pp4096",
+          "avg_ts": 8756.8,
+          "std_ts": 1084.68
+        },
+        {
+          "test": "tg128",
+          "avg_ts": 541.6,
+          "std_ts": 12.09
+        }
+      ],
+      "batched_decode": {
+        "1": 467.64,
+        "4": 1037.66,
+        "8": 1228.02,
+        "16": 2238.26,
+        "32": 2989.31
+      },
+      "pp512": {
+        "tok_s": 11578.39,
+        "std": 5214.99
+      },
+      "pp2048": {
+        "tok_s": 8384.59,
+        "std": 1754.73
+      },
+      "pp4096": {
+        "tok_s": 8756.8,
+        "std": 1084.68
+      },
+      "tg128": {
+        "tok_s": 541.6,
+        "std": 12.09
+      }
+    },
+    "wikitext2_ppl": {
+      "tokens": 16352,
+      "bf16_dequant_ref": 16.6403,
+      "bifp4_a8": 16.6474,
+      "bifp4_a8_delta": 0.0071,
+      "bifp4_a8_top1_agree_pct": 97.85,
+      "bifp4_a4": 16.871,
+      "bifp4_a4_delta": 0.2307,
+      "bifp4_a4_top1_agree_pct": 92.91
+    },
+    "verbatim_generations": {
+      "coding_merge_intervals": {
+        "prompt": "Write a clean Python function `merge_intervals(intervals)` that merges overlapping intervals and returns them sorted by start time. Include time and space complexity in 2 sentences.",
+        "bf16_ref": "Here is a clean Python function that merges overlapping intervals and returns them sorted by start time:\n\n```python\ndef merge_intervals(intervals):\n    if not intervals:\n        return []\n    \n    # Sort intervals based on the start time\n    intervals.sort(key=lambda x: x[0])\n    \n    merged = [intervals[0]]\n    \n    for current in intervals[1:]:\n        last = merged[-1]\n        if current[0] <= last[1]:\n            # Overlapping, merge them\n            merged[-1] = [last[0], max(last[1], current[1])]\n        else:\n            merged.append(current)\n    \n    return merged\n```\n\n**Time Complexity:** O(n log n) due to sorting,",
+        "bifp4_a8": "Here is a clean Python function that merges overlapping intervals and returns them sorted by start time:\n\n```python\ndef merge_intervals(intervals):\n    if not intervals:\n        return []\n    \n    # Sort intervals based on the start time\n    intervals.sort(key=lambda x: x[0])\n    \n    merged = [intervals[0]]\n    \n    for current in intervals[1:]:\n        last = merged[-1]\n        if current[0] <= last[1]:\n            # Overlapping, merge them\n            merged[-1] = [last[0], max(last[1], current[1])]\n        else:\n            merged.append(current)\n    \n    return merged\n```\n\n**Time Complexity:** O(n log n) due to sorting,",
+        "exact_token_matches": "150/150"
+      },
+      "math_trains": {
+        "prompt": "Solve step by step: A train leaves Station A at 9:00 AM traveling at 80 km/h. Another train leaves Station B (360 km away) at 9:30 AM traveling toward Station A at 100 km/h. At what exact time do they meet?",
+        "bf16_ref": "We are given:\n\n- **Train 1** leaves **Station A** at **9:00 AM** and travels toward **Station B** at **80 km/h**.\n- **Train 2** leaves **Station B** at **9:30 AM** and travels toward **Station A** at **100 km/h**.\n- **Distance between Station A and Station B** is **360 km**.\n\nWe are to find the **exact time** when the two trains meet.\n\n---\n\n### Step 1: Determine the head start of Train 1\n\nTrain 1 has a **1.5-hour head start** (from 9:00 AM to 9:30 AM)",
+        "bifp4_a8": "We are given:\n\n- **Train 1** leaves **Station A** at **9:00 AM** and travels toward **Station B** at **80 km/h**.\n- **Train 2** leaves **Station B** at **9:30 AM** and travels toward **Station A** at **100 km/h**.\n- **Distance between Station A and Station B** is **360 km**.\n\nWe are to find the **exact time** when the two trains meet.\n\n---\n\n### Step 1: Determine the head start of Train 1\n\nTrain 1 has a **1.5-hour head start** (from 9:00 AM to 9:30 AM)",
+        "exact_token_matches": "150/150"
+      },
+      "systems_1bit_bw": {
+        "prompt": "Explain in 4 concise bullet points why 1-bit and ternary LLM inference is memory-bandwidth bound during single-batch decode on modern GPUs.",
+        "bf16_ref": "- **1-bit quantization reduces model size**: Lower bitwidths decrease memory footprint, but the reduced precision can lead to increased memory bandwidth requirements during inference due to higher data movement.\n\n- **Ternary weights increase activation range**: Ternary weights (e.g., -1, 0, +1) require more memory for storage and computation, increasing the bandwidth needed to handle the expanded range of values during forward passes.\n\n- **Single-batch decode is memory bandwidth intensive**: During decoding, the model must access and process large tensors, which increases the memory bandwidth demand, especially with low-precision weights.\n\n- **Modern GPUs optimize for high bandwidth**: The memory bandwidth of GPUs is a key limiting factor, and low-precision or tern",
+        "bifp4_a8": "- **1-bit quantization reduces model size**: Lower bitwidths decrease memory footprint, but the reduced precision can't be fully exploited by modern GPUs, leading to underutilization of memory bandwidth.\n\n- **Ternary weights increase memory access complexity**: Ternary weights (e.g., -1, 0, +1) require more memory bandwidth for storage and computation compared to 1-bit, but GPUs are optimized for 32-bit operations, creating a mismatch.\n\n- **Single-batch decode limits parallelism**: On modern GPUs, memory bandwidth is a bottleneck, and single-batch decoding cannot exploit parallelism effectively due to the limited number of active operations per memory access.\n\n- **Memory bandwidth becomes the limiting factor**: As the",
+        "exact_token_matches": "25/150"
+      }
+    },
+    "speed": {
+      "vram_gb": {
+        "subfp4_a8": 1.15,
+        "subfp4_a4": 1.09,
+        "nvfp4": 6.39,
+        "fp8": 9.43,
+        "bf16": 16.38,
+        "vllm_i8": 9.43
+      },
+      "decode": {
+        "subfp4_a8": {
+          "1": {
+            "ms": 3.142,
+            "tok_s": 318.3
+          },
+          "4": {
+            "ms": 3.118,
+            "tok_s": 1282.9
+          },
+          "8": {
+            "ms": 3.113,
+            "tok_s": 2569.5
+          },
+          "16": {
+            "ms": 3.673,
+            "tok_s": 4356.2
+          },
+          "32": {
+            "ms": 6.212,
+            "tok_s": 5151.3
+          }
+        },
+        "subfp4_a4": {
+          "1": {
+            "ms": 3.513,
+            "tok_s": 284.7
+          },
+          "4": {
+            "ms": 3.492,
+            "tok_s": 1145.5
+          },
+          "8": {
+            "ms": 3.48,
+            "tok_s": 2298.6
+          },
+          "16": {
+            "ms": 3.947,
+            "tok_s": 4053.4
+          },
+          "32": {
+            "ms": 6.036,
+            "tok_s": 5301.6
+          }
+        },
+        "subfp4_hybrid": {
+          "1": {
+            "ms": 3.156,
+            "tok_s": 316.8
+          },
+          "4": {
+            "ms": 3.119,
+            "tok_s": 1282.6
+          },
+          "8": {
+            "ms": 3.118,
+            "tok_s": 2565.7
+          },
+          "16": {
+            "ms": 3.666,
+            "tok_s": 4363.8
+          },
+          "32": {
+            "ms": 6.185,
+            "tok_s": 5174.2
+          }
+        },
+        "nvfp4": {
+          "1": {
+            "ms": 7.678,
+            "tok_s": 130.2
+          },
+          "4": {
+            "ms": 7.404,
+            "tok_s": 540.2
+          },
+          "8": {
+            "ms": 7.584,
+            "tok_s": 1054.8
+          },
+          "16": {
+            "ms": 8.561,
+            "tok_s": 1869.0
+          },
+          "32": {
+            "ms": 8.876,
+            "tok_s": 3605.4
+          }
+        },
+        "fp8": {
+          "1": {
+            "ms": 8.099,
+            "tok_s": 123.5
+          },
+          "4": {
+            "ms": 7.998,
+            "tok_s": 500.1
+          },
+          "8": {
+            "ms": 8.332,
+            "tok_s": 960.1
+          },
+          "16": {
+            "ms": 9.466,
+            "tok_s": 1690.3
+          },
+          "32": {
+            "ms": 9.519,
+            "tok_s": 3361.8
+          }
+        },
+        "bf16": {
+          "1": {
+            "ms": 10.864,
+            "tok_s": 92.1
+          },
+          "4": {
+            "ms": 12.054,
+            "tok_s": 331.8
+          },
+          "8": {
+            "ms": 12.373,
+            "tok_s": 646.6
+          },
+          "16": {
+            "ms": 13.587,
+            "tok_s": 1177.6
+          },
+          "32": {
+            "ms": 14.059,
+            "tok_s": 2276.2
+          }
+        },
+        "vllm_i8": {
+          "1": {
+            "ms": 8.578,
+            "tok_s": 116.6
+          },
+          "4": {
+            "ms": 8.544,
+            "tok_s": 468.1
+          },
+          "8": {
+            "ms": 8.888,
+            "tok_s": 900.1
+          },
+          "16": {
+            "ms": 10.0,
+            "tok_s": 1600.0
+          },
+          "32": {
+            "ms": 10.406,
+            "tok_s": 3075.2
+          }
+        }
+      },
+      "prefill": {
+        "subfp4_a8": {
+          "512": {
+            "ms": 28.89,
+            "tok_s": 17721.6
+          },
+          "2048": {
+            "ms": 107.83,
+            "tok_s": 18993.0
+          },
+          "4096": {
+            "ms": 223.66,
+            "tok_s": 18313.1
+          }
+        },
+        "subfp4_a4": {
+          "512": {
+            "ms": 15.56,
+            "tok_s": 32914.0
+          },
+          "2048": {
+            "ms": 61.77,
+            "tok_s": 33157.3
+          },
+          "4096": {
+            "ms": 132.93,
+            "tok_s": 30812.5
+          }
+        },
+        "subfp4_hybrid": {
+          "512": {
+            "ms": 72.28,
+            "tok_s": 7084.0
+          },
+          "2048": {
+            "ms": 182.45,
+            "tok_s": 11225.2
+          },
+          "4096": {
+            "ms": 336.81,
+            "tok_s": 12161.3
+          }
+        },
+        "nvfp4": {
+          "512": {
+            "ms": 11.94,
+            "tok_s": 42886.7
+          },
+          "2048": {
+            "ms": 45.32,
+            "tok_s": 45191.4
+          },
+          "4096": {
+            "ms": 99.28,
+            "tok_s": 41255.2
+          }
+        },
+        "fp8": {
+          "512": {
+            "ms": 17.46,
+            "tok_s": 29321.2
+          },
+          "2048": {
+            "ms": 62.83,
+            "tok_s": 32593.8
+          },
+          "4096": {
+            "ms": 132.28,
+            "tok_s": 30963.8
+          }
+        },
+        "bf16": {
+          "512": {
+            "ms": 38.26,
+            "tok_s": 13383.1
+          },
+          "2048": {
+            "ms": 144.54,
+            "tok_s": 14168.9
+          },
+          "4096": {
+            "ms": 289.41,
+            "tok_s": 14152.9
+          }
+        },
+        "vllm_i8": {
+          "512": {
+            "ms": 16.62,
+            "tok_s": 30815.2
+          },
+          "2048": {
+            "ms": 63.02,
+            "tok_s": 32499.9
+          },
+          "4096": {
+            "ms": 126.38,
+            "tok_s": 32410.0
+          }
+        }
+      }
+    }
+  },
+  "real_bitnet_2b4t": {
+    "model": "microsoft/bitnet-b1.58-2B-4T",
+    "repack_sec": 4.07,
+    "config": {
+      "L": 30,
+      "D": 2560,
+      "n_h": 20,
+      "n_kv": 5,
+      "hd": 128,
+      "Dff": 6912,
+      "V": 128256,
+      "rope_theta": 500000.0,
+      "rms_eps": 1e-05
+    },
+    "llama_cpp_cuda": {
+      "error": "timeout after 180s",
+      "gguf_source": "Synapticode/bitnet-b1.58-2B-4T-tq2_0-gguf/bitnet-2b4t-tq2_0.gguf"
+    },
+    "wikitext2_ppl": {
+      "tokens": 16352,
+      "official_hf_bitnet": null,
+      "bf16_dequant_ref": 18.55,
+      "trifp4_a8": 18.5667,
+      "trifp4_a8_delta": 0.0167,
+      "trifp4_a8_top1_agree_pct": 97.09,
+      "trifp4_a4": 19.0768,
+      "trifp4_a4_delta": 0.5268,
+      "trifp4_a4_top1_agree_pct": 89.15
+    },
+    "verbatim_generations": {
+      "coding_merge_intervals": {
+        "prompt": "Write a clean Python function `merge_intervals(intervals)` that merges overlapping intervals and returns them sorted by start time. Include time and space complexity in 2 sentences.",
+        "bf16_ref": "```python\ndef merge_intervals(intervals):\n    if not intervals:\n        return []\n\n    # Sort intervals by start time\n    intervals.sort(key=lambda x: x[0])\n\n    merged = [intervals[0]]\n    for current in intervals[1:]:\n        if current[0] <= current[1] + 1:\n            merged[-1] = [current[0], max(current[1], merged[-1][1])]\n        else:\n            merged.append(current)\n\n    return merged\n```\n\nTime complexity is O(n log n) due to the sorting step, where n is the number of intervals. Space complexity is O(n) for storing the merged intervals.",
+        "trifp4_a8": "```python\ndef merge_intervals(intervals):\n    if not intervals:\n        return []\n\n    # Sort intervals by start time\n    intervals.sort(key=lambda x: x[0])\n\n    merged = [intervals[0]]\n    for current in intervals[1:]:\n        if current[0] <= current[1] + 1:\n            merged[-1] = [current[0], max(current[1], merged[-1][1])]\n        else:\n            merged.append(current)\n\n    return merged\n```\n\nTime complexity is O(n log n) due to the sorting step, where n is the number of intervals. Space complexity is O(n) for storing the merged intervals.",
+        "exact_token_matches": "139/139"
+      },
+      "math_trains": {
+        "prompt": "Solve step by step: A train leaves Station A at 9:00 AM traveling at 80 km/h. Another train leaves Station B (360 km away) at 9:30 AM traveling toward Station A at 100 km/h. At what exact time do they meet?",
+        "bf16_ref": "To solve this problem, we need to determine the time at which the two trains meet. Let's break it down step by step.\n\n1. **Determine the distance traveled by the first train before the second train starts:**\n   - The first train leaves Station A at 9:00 AM and travels at 80 km/h.\n   - The second train leaves Station B at 9:30 AM.\n   - The first train travels for 1.5 hours (from 9:00 AM to 9:30 AM) before the second train starts.\n   - Distance traveled by the first train in 1.5 hours: \\( 80 \\text{ km/h} \\times 1.5 \\text{ h}",
+        "trifp4_a8": "To solve this problem, we need to determine the time at which the two trains meet. Let's break it down step by step.\n\n1. **Determine the distance traveled by the first train before the second train starts:**\n   - The first train leaves Station A at 9:00 AM and travels at 80 km/h.\n   - The second train leaves Station B at 9:30 AM.\n   - The first train travels for 1.5 hours (from 9:00 AM to 9:30 AM) before the second train starts.\n   - Distance traveled by the first train in 1.5 hours = 80 km/h * 1.5 h = 120 km.\n\n2. **Calculate the",
+        "exact_token_matches": "130/150"
+      },
+      "systems_1bit_bw": {
+        "prompt": "Explain in 4 concise bullet points why 1-bit and ternary LLM inference is memory-bandwidth bound during single-batch decode on modern GPUs.",
+        "bf16_ref": "- **1-bit Inference**: In 1-bit inference, each model parameter is represented by a single bit, leading to a significant reduction in the precision of the model. This results in a large number of parameters being stored in a very small amount of memory, which can lead to memory constraints.\n\n- **Ternary LLMs**: Ternary LLMs use a ternary system for representing weights, where each weight can be one of three values (0, 1, or 2). This reduces the memory footprint compared to traditional 32-bit or 64-bit weights but still requires a substantial amount of memory to store the model parameters.\n\n- **Memory-Bandwidth Trade-off**: Modern GPUs have high memory bandwidth but limited",
+        "trifp4_a8": "- **1-bit Inference**: In 1-bit inference, each model parameter is represented by a single bit, leading to extremely high memory requirements. This forces the model to be very compact, often resulting in a significant reduction in model size compared to 32-bit or 64-bit models.\n\n- **Ternary LLMs**: Ternary LLMs use a ternary system for weights, where each parameter can be one of three values (0, 1, or 2). This reduces the memory footprint compared to traditional binary weights, but still requires substantial memory to store the model parameters.\n\n- **Memory-Bandwidth Limitation**: Both 1-bit and ternary LLMs suffer from memory-bandwidth limitations on modern",
+        "exact_token_matches": "28/150"
+      }
+    },
+    "speed": {
+      "vram_gb": {
+        "subfp4_a8": 1.21,
+        "subfp4_a4": 1.19,
+        "nvfp4": 1.83,
+        "fp8": 2.74,
+        "bf16": 4.82,
+        "vllm_i8": 2.74
+      },
+      "decode": {
+        "subfp4_a8": {
+          "1": {
+            "ms": 3.274,
+            "tok_s": 305.5
+          },
+          "4": {
+            "ms": 3.254,
+            "tok_s": 1229.3
+          },
+          "8": {
+            "ms": 3.22,
+            "tok_s": 2484.2
+          },
+          "16": {
+            "ms": 4.13,
+            "tok_s": 3873.8
+          },
+          "32": {
+            "ms": 5.766,
+            "tok_s": 5549.4
+          }
+        },
+        "subfp4_a4": {
+          "1": {
+            "ms": 3.989,
+            "tok_s": 250.7
+          },
+          "4": {
+            "ms": 3.899,
+            "tok_s": 1026.0
+          },
+          "8": {
+            "ms": 3.922,
+            "tok_s": 2039.8
+          },
+          "16": {
+            "ms": 4.543,
+            "tok_s": 3521.7
+          },
+          "32": {
+            "ms": 6.201,
+            "tok_s": 5160.5
+          }
+        },
+        "subfp4_hybrid": {
+          "1": {
+            "ms": 3.266,
+            "tok_s": 306.2
+          },
+          "4": {
+            "ms": 3.257,
+            "tok_s": 1228.3
+          },
+          "8": {
+            "ms": 3.222,
+            "tok_s": 2482.7
+          },
+          "16": {
+            "ms": 4.136,
+            "tok_s": 3868.3
+          },
+          "32": {
+            "ms": 5.781,
+            "tok_s": 5535.5
+          }
+        },
+        "nvfp4": {
+          "1": {
+            "ms": 4.742,
+            "tok_s": 210.9
+          },
+          "4": {
+            "ms": 4.746,
+            "tok_s": 842.9
+          },
+          "8": {
+            "ms": 4.659,
+            "tok_s": 1717.1
+          },
+          "16": {
+            "ms": 4.557,
+            "tok_s": 3510.7
+          },
+          "32": {
+            "ms": 4.659,
+            "tok_s": 6868.4
+          }
+        },
+        "fp8": {
+          "1": {
+            "ms": 4.21,
+            "tok_s": 237.6
+          },
+          "4": {
+            "ms": 4.153,
+            "tok_s": 963.1
+          },
+          "8": {
+            "ms": 4.035,
+            "tok_s": 1982.4
+          },
+          "16": {
+            "ms": 3.972,
+            "tok_s": 4027.9
+          },
+          "32": {
+            "ms": 4.145,
+            "tok_s": 7720.5
+          }
+        },
+        "bf16": {
+          "1": {
+            "ms": 4.473,
+            "tok_s": 223.6
+          },
+          "4": {
+            "ms": 6.256,
+            "tok_s": 639.4
+          },
+          "8": {
+            "ms": 6.268,
+            "tok_s": 1276.4
+          },
+          "16": {
+            "ms": 6.305,
+            "tok_s": 2537.8
+          },
+          "32": {
+            "ms": 5.939,
+            "tok_s": 5388.5
+          }
+        },
+        "vllm_i8": {
+          "1": {
+            "ms": 3.915,
+            "tok_s": 255.5
+          },
+          "4": {
+            "ms": 3.891,
+            "tok_s": 1027.9
+          },
+          "8": {
+            "ms": 3.873,
+            "tok_s": 2065.5
+          },
+          "16": {
+            "ms": 3.932,
+            "tok_s": 4069.6
+          },
+          "32": {
+            "ms": 4.235,
+            "tok_s": 7556.2
+          }
+        }
+      },
+      "prefill": {
+        "subfp4_a8": {
+          "512": {
+            "ms": 11.56,
+            "tok_s": 44274.4
+          },
+          "2048": {
+            "ms": 38.63,
+            "tok_s": 53009.3
+          },
+          "4096": {
+            "ms": 83.08,
+            "tok_s": 49301.0
+          }
+        },
+        "subfp4_a4": {
+          "512": {
+            "ms": 10.43,
+            "tok_s": 49112.6
+          },
+          "2048": {
+            "ms": 28.96,
+            "tok_s": 70723.1
+          },
+          "4096": {
+            "ms": 63.94,
+            "tok_s": 64058.7
+          }
+        },
+        "subfp4_hybrid": {
+          "512": {
+            "ms": 37.64,
+            "tok_s": 13601.2
+          },
+          "2048": {
+            "ms": 73.48,
+            "tok_s": 27872.6
+          },
+          "4096": {
+            "ms": 126.87,
+            "tok_s": 32284.1
+          }
+        },
+        "nvfp4": {
+          "512": {
+            "ms": 8.93,
+            "tok_s": 57344.6
+          },
+          "2048": {
+            "ms": 20.1,
+            "tok_s": 101889.9
+          },
+          "4096": {
+            "ms": 45.08,
+            "tok_s": 90852.9
+          }
+        },
+        "fp8": {
+          "512": {
+            "ms": 8.15,
+            "tok_s": 62818.3
+          },
+          "2048": {
+            "ms": 25.12,
+            "tok_s": 81530.8
+          },
+          "4096": {
+            "ms": 52.83,
+            "tok_s": 77531.4
+          }
+        },
+        "bf16": {
+          "512": {
+            "ms": 13.68,
+            "tok_s": 37426.2
+          },
+          "2048": {
+            "ms": 48.96,
+            "tok_s": 41834.3
+          },
+          "4096": {
+            "ms": 102.29,
+            "tok_s": 40041.3
+          }
+        },
+        "vllm_i8": {
+          "512": {
+            "ms": 13.77,
+            "tok_s": 37174.7
+          },
+          "2048": {
+            "ms": 25.06,
+            "tok_s": 81714.9
+          },
+          "4096": {
+            "ms": 52.77,
+            "tok_s": 77626.8
+          }
+        }
+      }
+    }
+  },
+  "real_bonsai_27b": {
+    "model": "prism-ml/Ternary-Bonsai-2.5-27B-GGUF (Ternary-Bonsai-2.5-27B-Q2_0.gguf)",
+    "gguf_gb": 7.673,
+    "ptq1_0_gguf_gb": 5.994,
+    "gguf_arch": "qwen35",
+    "llama_cpp_cuda": {
+      "raw_rows": [
+        {
+          "test": "pp512",
+          "avg_ts": 4575.72,
+          "std_ts": 67.88
+        },
+        {
+          "test": "pp2048",
+          "avg_ts": 4372.23,
+          "std_ts": 156.9
+        },
+        {
+          "test": "tg64",
+          "avg_ts": 132.97,
+          "std_ts": 0.46
+        }
+      ],
+      "batched_decode": {
+        "1": 119.11,
+        "4": 345.85,
+        "8": 476.02,
+        "16": 937.42
+      },
+      "pp512": {
+        "tok_s": 4575.72,
+        "std": 67.88
+      },
+      "pp2048": {
+        "tok_s": 4372.23,
+        "std": 156.9
+      },
+      "tg64": {
+        "tok_s": 132.97,
+        "std": 0.46
+      }
+    },
+    "speed_64layer_27b": {
+      "vram_gb": {
+        "subfp4_a8": 7.17,
+        "subfp4_a4": 7.01,
+        "nvfp4": 13.45,
+        "fp8": 22.7,
+        "bf16": 43.83,
+        "vllm_i8": 22.7
+      },
+      "decode": {
+        "subfp4_a8": {
+          "1": {
+            "ms": 11.523,
+            "tok_s": 86.8
+          },
+          "4": {
+            "ms": 11.347,
+            "tok_s": 352.5
+          },
+          "8": {
+            "ms": 11.387,
+            "tok_s": 702.6
+          },
+          "16": {
+            "ms": 13.057,
+            "tok_s": 1225.4
+          }
+        },
+        "subfp4_a4": {
+          "1": {
+            "ms": 12.235,
+            "tok_s": 81.7
+          },
+          "4": {
+            "ms": 12.042,
+            "tok_s": 332.2
+          },
+          "8": {
+            "ms": 12.094,
+            "tok_s": 661.5
+          },
+          "16": {
+            "ms": 13.487,
+            "tok_s": 1186.3
+          }
+        },
+        "subfp4_hybrid": {
+          "1": {
+            "ms": 11.519,
+            "tok_s": 86.8
+          },
+          "4": {
+            "ms": 11.34,
+            "tok_s": 352.7
+          },
+          "8": {
+            "ms": 11.395,
+            "tok_s": 702.1
+          },
+          "16": {
+            "ms": 13.048,
+            "tok_s": 1226.3
+          }
+        },
+        "nvfp4": {
+          "1": {
+            "ms": 18.565,
+            "tok_s": 53.9
+          },
+          "4": {
+            "ms": 18.794,
+            "tok_s": 212.8
+          },
+          "8": {
+            "ms": 18.097,
+            "tok_s": 442.1
+          },
+          "16": {
+            "ms": 18.873,
+            "tok_s": 847.8
+          }
+        },
+        "fp8": {
+          "1": {
+            "ms": 21.231,
+            "tok_s": 47.1
+          },
+          "4": {
+            "ms": 21.212,
+            "tok_s": 188.6
+          },
+          "8": {
+            "ms": 21.02,
+            "tok_s": 380.6
+          },
+          "16": {
+            "ms": 21.719,
+            "tok_s": 736.7
+          }
+        },
+        "bf16": {
+          "1": "OOM",
+          "4": "OOM",
+          "8": "OOM",
+          "16": "OOM"
+        },
+        "vllm_i8": {
+          "1": {
+            "ms": 22.921,
+            "tok_s": 43.6
+          },
+          "4": {
+            "ms": 22.793,
+            "tok_s": 175.5
+          },
+          "8": {
+            "ms": 22.834,
+            "tok_s": 350.4
+          },
+          "16": {
+            "ms": 23.482,
+            "tok_s": 681.4
+          }
+        }
+      },
+      "prefill": {
+        "subfp4_a8": {
+          "512": {
+            "ms": 80.42,
+            "tok_s": 6366.2
+          },
+          "2048": {
+            "ms": 316.47,
+            "tok_s": 6471.4
+          }
+        },
+        "subfp4_a4": {
+          "512": {
+            "ms": 51.37,
+            "tok_s": 9967.0
+          },
+          "2048": {
+            "ms": 212.62,
+            "tok_s": 9632.0
+          }
+        },
+        "subfp4_hybrid": {
+          "512": {
+            "ms": 332.1,
+            "tok_s": 1541.7
+          },
+          "2048": {
+            "ms": 636.95,
+            "tok_s": 3215.3
+          }
+        },
+        "nvfp4": {
+          "512": {
+            "ms": 29.37,
+            "tok_s": 17432.1
+          },
+          "2048": {
+            "ms": 116.13,
+            "tok_s": 17635.2
+          }
+        },
+        "fp8": {
+          "512": {
+            "ms": 46.2,
+            "tok_s": 11083.3
+          },
+          "2048": {
+            "ms": 162.82,
+            "tok_s": 12578.1
+          }
+        },
+        "bf16": {
+          "512": "OOM",
+          "2048": "OOM"
+        },
+        "vllm_i8": {
+          "512": {
+            "ms": 42.69,
+            "tok_s": 11992.2
+          },
+          "2048": {
+            "ms": 161.22,
+            "tok_s": 12702.9
+          }
+        }
+      }
+    }
+  },
+  "wall_sec": 753.6
+}
