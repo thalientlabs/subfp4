@@ -4,7 +4,7 @@
  * ====================================================================================
  * Powers ALL THREE V2 Blackwell `sm_120a` (`RTX PRO 6000` / `RTX 5090`) products from
  * ONE zero-spill translation unit (0 bytes stack, 0 spill stores, 0 spill loads):
- *   1. `552B DeepSeek-V4.1` on ONE `96 GB RTX PRO 6000` (`#2c` / `Tier A-DD` 4-bucket
+ *   1. `552B DeepSeek-V4.1` on ONE `96 GB RTX PRO 6000` (4-bucket
  *      heterogeneous `{1024, 1536, 2048, 2304} x {12b, 16b}` + `TP=2` `{512, 768, 1024, 1152}`)
  *   2. `DeepSeek-V4.1 v3-CodeMath` (`2304 @ 12b/16b` Hot-Cold MoE)
  *   3. `Glimmer-12b` (`6.28 GB` `1.5625 bpw` Dense `Muse-Glimmer-1.5-30B`)

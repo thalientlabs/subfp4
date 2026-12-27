@@ -2,6 +2,30 @@
 
 All notable changes to `subfp4` are documented in this file.
 
+## [0.6.0] — 2026-12-27
+
+### Added
+- **Zero-Spill 2-Bit `E8-KV` Paged KV Cache & Split-K GQA FlashDecoding (`subfp4_e8_kv_sm120.cu`, `ops_e8_kv.py`, `vllm_e8_kv_plugin.py`, `--e8-kv {e8_k4v2,e8_k2v2_qjl}`):**
+  - `11/11` PTXAS-certified `sm_120a` kernels at **`0` register spills, `0` spill loads/stores, and `0 B` stack frame**.
+  - Supports `e8_k4v2` (`106 B/head/tok`, `3.3125 bpw`, `1,696 B/page`) and `e8_k2v2_qjl` (`84 B/head/tok`, `2.625 bpw`, `1,344 B/page`), with `512`-slot non-aliasing running-mean (`MU_SLOTS=512`) tracking, exact recycled-block sink/recent tag invalidation, and automatic CLI/plugin setup of `VLLM_KV_CACHE_LAYOUT=HND`, `--block-size 128`, `--attention-backend TRITON_ATTN`, and `--kv-cache-dtype-skip-layers sliding_window`.
+- **Zero-Spill `12b/16b` Heterogeneous MoE & Hybrid Dense Engine + NVMe Engram LRU (`subfp4_e8_het12b_sm120.cu`, `e8_12b_lut_const.cuh`, `ops_e8_het12b.py`, `vllm_het12b_plugin.py`, `nvme_engram_lru.py`):**
+  - `46/46` PTXAS-certified `sm_120a` kernels at **`0` spills and `0 B` stack**, featuring a `16.0 KiB` `4,096`-entry `12b` SMEM LUT (`shell4_plus_int6`), coalesced `3 × uint32` planar layout (`12 B/lane`), zero-host-sync 4-bucket MoE dispatch + `W2A8` Stream-K, hybrid Dense (`packed_e8_12b_v1` / `packed_e8_het12_16_v1`) auto-detection in `subfp4 serve`, and multi-threaded `os.pread` LRU Engram streaming (`NVMePreadLRUEngramTable`).
+- **`0.500 bpw` `S16_ue` Scale Deduplication + Lazy Dense & Right-Sized MoE/DSpark Scratch (`ops_e8.py`, `vllm_plugin.py`):**
+  - Deduplicated `sm_120a` `GS=16` scale layout from `1.000 bpw` `(..., 32, 2)` to exact **`0.500 bpw`** `(..., 16, 2)` (`0.0` dequant max error across all 7 `Muse` shapes & MoE `GS=16`, `0.0` CUDA-Graph diff).
+  - Mode-specific lazy dense scratch and right-sized MoE/DSpark scratch reclaim **`-1.92 GiB`** on `Muse v4-GS16` (`8.91 GiB` loaded GPU text weights) and **`-1.12 GiB`** on `E8-DSpark` (`1× 96 GB` `552B` preview fits at `88.96 GiB` with `3.02×` `262K` KV).
+- **Expanded Z3 SMT Formal Proofs (`22/22` UNSAT) & CPU Smoke Suite (`11/11` Linux CI):**
+  - Added `E8KV_T1..T3` (wire pack/unpack bijection, zero-OOB paged Split-K indexing & tag safety, `H_128` involution & softmax shift-invariance) and `E8_HET_T1..T3` (`12b` planar/byte bijection, 4-bucket zero-OOB sizing, `4,096/4,096` `E8 ∩ E2M1^8` exactness & `mxf8f6f4` unpack) -> **`22/22 PROVED (UNSAT)` with `22/22` injected bugs caught**, plus `test_v060_e8_kv_het12b_cli_and_s16_dedup` in `tests/test_cpu_smoke.py`.
+
+### Verified (`v0.6.0` Blackwell Live Wheel Certification)
+- **Zero-Spill Kernel & CPU Suites (`nvcc 13.2.86`):** **`168/168`** core `sm_120a` CUDA kernels (**`131/131`** E8+v0.6.0: `11` `E8-KV` + `46` `12b/16b` Het + `20` `W2A8` + `29` Dense + `25` MoE, plus `19` Stream-K + `18` E2E ops) certified at `0` spills and `0 B` stack; **`22/22`** Z3 SMT UNSAT; GitHub Actions CI green on Python `3.11` & `3.12`.
+- **Live Enforced `< 12 GiB` `262,144`-Context `Muse-Glimmer-1.5-30B-SubFP4` (`v4-GS16` + `E8-KV`, `vLLM 0.36.0`, `subfp4-0.6.0` wheel, `1× RTX PRO 6000` under enforced `11.45 GiB` cap from `0.0 MiB` baseline):**
+  - `8.91 GiB` loaded GPU text weights (`9.23 GB` pure GPU text tensors; `11.54 GB` `e8_k4v2` / `11.39 GB` `e8_k2v2_qjl` OpenEvals VRAM via proposed `gguf_memory.py` patch, PR pending).
+  - `--e8-kv e8_k4v2`: `10.92 GiB` idle / `11.79 GiB` peak @ `250K`, `2.21 GiB` KV (`1.01×` `262K`), **`49.57 tok/s`** `250K` SSE, **`7/7` API**, **`12/12` native OpenAI tools**, **`3/3` Real-Prose NIAH (`32K/128K/250K`)**.
+  - `--e8-kv e8_k2v2_qjl`: `10.93 GiB` idle / `11.80 GiB` peak @ `250K`, `2.21 GiB` KV (`1.28×` `262K` = `335.5K` tok), **`45.03 tok/s`** `250K` SSE, **`7/7` API**, **`12/12` tools**, **`3/3` NIAH**.
+  - Quality: `WT2 7.659 / KL 0.2266` (`-22.8%` vs `v3`), `86.89%` Core-5 (`+1.86 pp` vs `v3`, `0%` loops), self-run `100`-turn capped local Docker OpenEvals `46.00 ± 6.77` (`50`-task: `TB 2.1 60.0%`, `DeepSWE 32.0%` / `71.5%` mean F2P) & `10`-task paired patched-`e8_k4v2` **`6/10` vs `v3` `5/10`** and **tying `59.6 GB Meta BF16` `6/10` (`p=1.000`)** (`0` leaks/`0` bad JSON in `3,800` calls; official PR pending).
+- **Live `1× 96 GB` Single-GPU `552B` DeepSeek-V4.1 Preview (`12b/16b` Het MoE, `92.06 GB` OE VRAM):** Macro NLL **`0.640`** beating `124.2 GB UD-IQ1_S` (`0.690`, `p=1.0`); Non-MTP `84.41 GiB` / `9.87×` `262K` KV / `54.5 c=1` / `181.9 c=4`; `+E8-DSpark` `88.96 GiB` / `3.02×` `262K` KV / **`132.5 c=1` coding (`AL=4.08`)** / **`323.7 c=4` coding (`1,094 mJ` = `-45.4%` energy vs `2×` GPUs)** / `3/3` `250K` NIAH / `12/12` tools / **`7/10` live `TB 2.1`**.
+- **Backward Compatibility:** Live enforced-cap smokes passed on `Muse v3` (`10.4 GiB` cap, `7.63 GiB` wts, `1.66×` `262K` KV) and hybrid `12b` Dense (`9.4 GiB` cap, `6.54 GiB` wts, `1.83×` `262K` KV), while retaining full compatibility with standalone `2× 96 GB` `DeepSeek-V4.1-Flash-SubFP4` (`165.39 / 170.19 GB` OE VRAM).
+
 ## [0.5.5] — 2026-12-25
 
 ### Added
