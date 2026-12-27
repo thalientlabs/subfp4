@@ -276,14 +276,14 @@ __global__ void pack_e8_dense_sm120_kernel(
         }
     }
 
-    if (S_gs16_ue_out && S_gs16_ue_in) {
-        int r_sel = ((tg & 1) == 0) ? row_lo : row_hi;
+    if (S_gs16_ue_out && S_gs16_ue_in && tg < 2) {
+        int r_sel = (tg == 0) ? row_lo : row_hi;
         const uint8_t *sp = S_gs16_ue_in + (size_t)r_sel * (K >> 4) + g128 * 8;
         uint32_t s0 = static_cast<uint32_t>(sp[0]) | (static_cast<uint32_t>(sp[1]) << 8)
                     | (static_cast<uint32_t>(sp[2]) << 16) | (static_cast<uint32_t>(sp[3]) << 24);
         uint32_t s1 = static_cast<uint32_t>(sp[4]) | (static_cast<uint32_t>(sp[5]) << 8)
                     | (static_cast<uint32_t>(sp[6]) << 16) | (static_cast<uint32_t>(sp[7]) << 24);
-        S_gs16_ue_out[(tile_idx * 4 + wid) * 32 + lane] = make_uint2(s0, s1);
+        S_gs16_ue_out[(tile_idx * 4 + wid) * 16 + (g << 1) + tg] = make_uint2(s0, s1);
     }
 }
 
@@ -388,7 +388,7 @@ e8_dense_sm120_gemv_h2_kernel(
     const uint4    *W_base    = W_a4 + ((size_t)nt * num_g) * 128 + wsub * 32 + lane;
     const __half2  *S128f_b   = S128_f16 ? (S128_f16 + ((size_t)nt * num_g) * 32  + wsub * 8  + g)    : nullptr;
     const uint16_t *S128u_b   = S128_ue  ? (S128_ue  + ((size_t)nt * num_g) * 32  + wsub * 8  + g)    : nullptr;
-    const uint2    *S16u_b    = S16_ue   ? (S16_ue   + ((size_t)nt * num_g) * 128 + wsub * 32 + lane) : nullptr;
+    const uint2    *S16u_b    = S16_ue   ? (S16_ue   + ((size_t)nt * num_g) * 64  + wsub * 16 + (g << 1) + (tg & 1)) : nullptr;
 
     float acc_lo[B_MAX], acc_hi[B_MAX];
     #pragma unroll
@@ -455,7 +455,7 @@ e8_dense_sm120_gemv_h2_kernel(
                 }
             }
         } else {
-            uint2 s_mine = __ldg(S16u_b + (size_t)gk * 128);
+            uint2 s_mine = __ldg(S16u_b + (size_t)gk * 64);
             uint32_t peer_x = __shfl_xor_sync(0xFFFFFFFFu, s_mine.x, 1, 4);
             uint32_t peer_y = __shfl_xor_sync(0xFFFFFFFFu, s_mine.y, 1, 4);
             bool odd_tg = (tg & 1) != 0;
@@ -633,12 +633,12 @@ e8_dense_sm120_a4_kernel(
 
     const uint4    *W_base = W_a4 + ((size_t)nt * num_g) * 128 + wid * 32 + lane;
     const uint16_t *S128_b = S_gs128 ? (S_gs128 + ((size_t)nt * num_g) * 32 + wid * 8 + g) : nullptr;
-    const uint2    *S16_b  = S_gs16  ? (S_gs16  + ((size_t)nt * num_g) * 128 + wid * 32 + lane) : nullptr;
+    const uint2    *S16_b  = S_gs16  ? (S_gs16  + ((size_t)nt * num_g) * 64 + wid * 16 + (g << 1) + (tg & 1)) : nullptr;
 
     load_x128(0, k_start);
     uint4    w_cur   = __ldg(W_base + (size_t)k_start * 128);
     uint16_t s128_c  = (!IS_GS16) ? __ldg(S128_b + (size_t)k_start * 32) : 0;
-    uint2    s16_c   = ( IS_GS16) ? __ldg(S16_b  + (size_t)k_start * 128) : make_uint2(0u, 0u);
+    uint2    s16_c   = ( IS_GS16) ? __ldg(S16_b  + (size_t)k_start * 64) : make_uint2(0u, 0u);
     __syncthreads();
 
     for (int ks = 0; ks < k_steps; ++ks) {
@@ -653,7 +653,7 @@ e8_dense_sm120_a4_kernel(
             load_x128(nxt, kt_nxt);
             w_nxt = __ldg(W_base + (size_t)kt_nxt * 128);
             if constexpr (!IS_GS16) s128_n = __ldg(S128_b + (size_t)kt_nxt * 32);
-            else                    s16_n  = __ldg(S16_b  + (size_t)kt_nxt * 128);
+            else                    s16_n  = __ldg(S16_b  + (size_t)kt_nxt * 64);
         }
 
         uint32_t sfa0, sfa1;
@@ -808,7 +808,7 @@ e8_dequant_sm120_to_bf16_kernel(
         sw_lo_128 = ue4m3_byte_to_float(static_cast<uint8_t>(su & 0xFFu)) * ar_lo;
         sw_hi_128 = ue4m3_byte_to_float(static_cast<uint8_t>(su >> 8))    * ar_hi;
     } else {
-        uint2 s_mine = __ldg(&S16_ue[(tile_idx * 4 + wid) * 32 + lane]);
+        uint2 s_mine = __ldg(&S16_ue[(tile_idx * 4 + wid) * 16 + (g << 1) + (tg & 1)]);
         uint32_t peer_x = __shfl_xor_sync(0xFFFFFFFFu, s_mine.x, 1, 4);
         uint32_t peer_y = __shfl_xor_sync(0xFFFFFFFFu, s_mine.y, 1, 4);
         bool odd_tg = (tg & 1) != 0;

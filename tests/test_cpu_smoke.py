@@ -23,10 +23,13 @@ from subfp4.e8_codebook import (
 
 
 def test_version_and_public_exports() -> None:
-    assert subfp4.__version__ == "0.5.5"
+    assert subfp4.__version__ == "0.6.0"
     for attr in (
         "pack_e8", "e8_gemm", "e8_gemm_w2a8", "e8_gemm_w2a16",
         "e8_moe_gemm", "e8_moe_gemm_w2a8", "e8_dequant", "bifp4_gemm", "trifp4_gemm",
+        "E8KVCacheSideState", "compile_e8_kv_lib", "e8_kv_flash_decode",
+        "HetMoEBucket", "pack_e8_12b_u8", "e8_12b_dense_gemm", "e8_het_moe_forward",
+        "NVMePreadLRUEngramTable",
     ):
         assert hasattr(subfp4, attr), f"Missing export: {attr}"
 
@@ -414,3 +417,103 @@ def test_w2a8_cli_compile_tag_and_e8_dspark_config(monkeypatch: pytest.MonkeyPat
         assert res["e8_dspark"] is True
         assert res["e8_dspark_layers"] == 1
         assert res["e8_moe_layers"] == 2
+
+
+def test_v060_e8_kv_het12b_cli_and_s16_dedup(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify v0.6.0 E8-KV / Het12b API imports, CLI `--e8-kv` forwarding, NVMe LRU parity, & S16_ue 0.500 bpw."""
+    torch = pytest.importorskip("torch")
+    from subfp4 import nvme_engram_lru, ops_e8, ops_e8_het12b, ops_e8_kv, vllm_e8_kv_plugin, vllm_het12b_plugin
+    from subfp4.cli import main as cli_main
+
+    # 1. Verify E8-KV constants & vLLM dtype specs
+    assert ops_e8_kv.MU_SLOTS == 512
+    assert ops_e8_kv.PAGE_BYTES_K4V2 == 1696
+    assert ops_e8_kv.PAGE_BYTES_K2V2 == 1344
+    assert vllm_e8_kv_plugin.E8_KV_DTYPE_SPEC["e8_k2v2_qjl"]["state_content_bytes"] == 84
+    assert vllm_e8_kv_plugin.E8_KV_DTYPE_SPEC["e8_k4v2"]["state_content_bytes"] == 106
+    assert ops_e8_kv.choose_num_splits(1, 262144, H_kv=2, sm_count=188) % 4 == 0
+
+    # 2. Verify packaged CUDA sources & headers exist inside wheel tree
+    for fname in (
+        "subfp4_e8_dense.cu",
+        "subfp4_e8_moe.cu",
+        "subfp4_e8_w2a8.cu",
+        "subfp4_e8_kv_sm120.cu",
+        "subfp4_e8_het12b_sm120.cu",
+        "e8_lut_const.cuh",
+        "e8_12b_lut_const.cuh",
+    ):
+        assert (ops_e8.CSRC_DIR / fname).is_file(), f"Missing packaged csrc file: {fname}"
+    assert ops_e8_het12b.CU_PATH.is_file()
+    assert ops_e8_het12b.LUT12_PATH.is_file()
+    assert hasattr(vllm_het12b_plugin, "register_het12b_vllm_plugin")
+
+    # 3. Verify deduplicated sm_120a S16_ue shape (0.500 bpw = N * K / 16 bytes, NOT 1.000 bpw!)
+    ops_src = Path(ops_e8.__file__).read_text(encoding="utf-8")
+    assert "(N // 64, num_g, 4, 16, 2)" in ops_src
+    assert "(E, N // 64, num_g, 4, 16, 2)" in ops_src
+    assert "(N // 64, num_g, 4, 32, 2)" not in ops_src
+    assert "(E, N // 64, num_g, 4, 32, 2)" not in ops_src
+    N_t, K_t = 19968, 6656
+    s16_dedup_bytes = (N_t // 64) * (K_t // 128) * 4 * 16 * 2 * 4
+    assert s16_dedup_bytes == (N_t * K_t) // 16
+
+    # 4. Verify CLI `--e8-kv` forwarding & `SUBFP4_E8_KV` env var + hybrid 12b/16b auto-quantization
+    monkeypatch.delenv("SUBFP4_E8_KV", raising=False)
+    rc_kv = cli_main(["serve", "/tmp/nonexistent", "--e8-kv", "e8_k2v2_qjl", "--dry-run"])
+    assert rc_kv == 0
+    out_kv = capsys.readouterr().out
+    assert "--kv-cache-dtype e8_k2v2_qjl" in out_kv
+    assert "--kv-cache-dtype-skip-layers sliding_window" in out_kv
+    assert "--block-size 128" in out_kv
+    assert "--attention-backend TRITON_ATTN" in out_kv
+
+    monkeypatch.setenv("SUBFP4_E8_KV", "e8_k4v2")
+    rc_env = cli_main(["serve", "/tmp/nonexistent", "--dry-run"])
+    assert rc_env == 0
+    out_env = capsys.readouterr().out
+    assert "--kv-cache-dtype e8_k4v2" in out_env
+
+    monkeypatch.setenv("SUBFP4_E8_KV", "invalid_kv_mode")
+    assert cli_main(["serve", "/tmp/nonexistent", "--dry-run"]) == 2
+    monkeypatch.delenv("SUBFP4_E8_KV", raising=False)
+
+    # Auto-detect `subfp4_experimental_12b` for hybrid 12b/16b dense checkpoints
+    with tempfile.TemporaryDirectory() as td:
+        tp = Path(td)
+        (tp / "config.json").write_text(
+            json.dumps({
+                "model_type": "muse_glimmer",
+                "quantization_config": {
+                    "quant_method": "subfp4_experimental_12b",
+                    "format": "packed_e8_het12_16_v1",
+                    "layer_bits": [16, 12, 12, 16],
+                },
+            }),
+            encoding="utf-8",
+        )
+        rc_12b = cli_main(["serve", str(tp), "--e8-kv", "e8_k2v2_qjl", "--dry-run"])
+        assert rc_12b == 0
+        out_12b = capsys.readouterr().out
+        assert "--quantization subfp4_experimental_12b" in out_12b
+
+        # 5. NVMePreadLRUEngramTable CPU bit-exact smoke test
+        wf, sf = tp / "w.bin", tp / "s.bin"
+        n_rows, wb, sb = 64, 16, 4
+        w_arr = np.arange(n_rows * wb, dtype=np.uint8).reshape(n_rows, wb)
+        s_arr = (np.arange(n_rows * sb, dtype=np.uint8) + 7).reshape(n_rows, sb)
+        wf.write_bytes(w_arr.tobytes())
+        sf.write_bytes(s_arr.tobytes())
+        tbl = nvme_engram_lru.NVMePreadLRUEngramTable(wf, 0, sf, 0, n_rows, wb, sb, lru_max_rows=16, io_threads=2)
+        try:
+            wt, st = tbl.lookup([0, 17, 63, 17])
+            assert torch.equal(wt, torch.from_numpy(w_arr[[0, 17, 63, 17]]))
+            assert torch.equal(st, torch.from_numpy(s_arr[[0, 17, 63, 17]]))
+            assert tbl.hits == 0 and tbl.misses == 4
+            wt2, st2 = tbl.lookup([17, 63])
+            assert torch.equal(wt2, torch.from_numpy(w_arr[[17, 63]]))
+            assert tbl.hits == 2
+        finally:
+            tbl.close()

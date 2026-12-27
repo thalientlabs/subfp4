@@ -296,16 +296,23 @@ def _cmd_serve(args: argparse.Namespace, extra_vllm_args: List[str]) -> int:
         if cfg_file.is_file():
             cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
         if not args.dry_run and not args.skip_verify and (resolved_dir / "subfp4_config.json").is_file():
-            rep = verify_e8_checkpoint(resolved_dir, deep_check=False)
-            if not rep.get("ok", False):
-                print(f"[subfp4 serve] Checkpoint verification failed: {rep.get('errors')}", file=sys.stderr)
-                return 1
-            print(
-                f"[subfp4 serve] Verified `{orig_model_ref}`: "
-                f"format={rep['format']} | dense_e8={rep['e8_dense_layers']} | "
-                f"moe_e8={rep['e8_moe_layers']} | total_gb={rep['total_weight_gb']:.2f}",
-                flush=True,
-            )
+            qfmt = str((cfg.get("quantization_config") or {}).get("format") or "")
+            if qfmt in ("packed_e8_12b_v1", "packed_e8_het12_16_v1"):
+                print(
+                    f"[subfp4 serve] Detected `{qfmt}` checkpoint `{orig_model_ref}` (skipping packed_e8_v1 verifier).",
+                    flush=True,
+                )
+            else:
+                rep = verify_e8_checkpoint(resolved_dir, deep_check=False)
+                if not rep.get("ok", False):
+                    print(f"[subfp4 serve] Checkpoint verification failed: {rep.get('errors')}", file=sys.stderr)
+                    return 1
+                print(
+                    f"[subfp4 serve] Verified `{orig_model_ref}`: "
+                    f"format={rep['format']} | dense_e8={rep['e8_dense_layers']} | "
+                    f"moe_e8={rep['e8_moe_layers']} | total_gb={rep['total_weight_gb']:.2f}",
+                    flush=True,
+                )
 
     env = dict(os.environ)
     vram_gb = _query_gpu_vram_gb()
@@ -356,6 +363,23 @@ def _cmd_serve(args: argparse.Namespace, extra_vllm_args: List[str]) -> int:
             flush=True,
         )
 
+    e8_kv_mode = args.e8_kv or env.get("SUBFP4_E8_KV", "").strip() or None
+    if e8_kv_mode is not None:
+        if e8_kv_mode not in ("e8_k4v2", "e8_k2v2_qjl"):
+            print(
+                f"[subfp4 serve] ERROR: Unsupported --e8-kv / SUBFP4_E8_KV mode {e8_kv_mode!r}; "
+                "expected 'e8_k4v2' or 'e8_k2v2_qjl'.",
+                file=sys.stderr,
+            )
+            return 2
+        env["SUBFP4_E8_KV"] = e8_kv_mode
+        env["SUBFP4_E8KV_DTYPE"] = e8_kv_mode
+        env.setdefault("VLLM_KV_CACHE_LAYOUT", "HND")
+        print(
+            f"[subfp4 serve] Enabled zero-spill Blackwell 2-Bit E8-KV (`{e8_kv_mode}`, `VLLM_KV_CACHE_LAYOUT=HND`).",
+            flush=True,
+        )
+
     if args.pad_k3072:
         env["SUBFP4_GOSS_PAD_K3072"] = "1"
         print("[subfp4 serve] Enabled `gpt-oss` K=2944->3072 Tensor Core padding (`SUBFP4_GOSS_PAD_K3072=1`).", flush=True)
@@ -381,7 +405,27 @@ def _cmd_serve(args: argparse.Namespace, extra_vllm_args: List[str]) -> int:
         cmd.extend(["--revision", args.revision])
 
     if not _has_flag(extra_vllm_args, "--quantization") and not _has_flag(extra_vllm_args, "-q"):
-        cmd.extend(["--quantization", "subfp4"])
+        qcfg_file = cfg.get("quantization_config") or {}
+        qm_auto = (
+            "subfp4_experimental_12b"
+            if isinstance(qcfg_file, dict)
+            and (
+                qcfg_file.get("quant_method") == "subfp4_experimental_12b"
+                or qcfg_file.get("format") in ("packed_e8_12b_v1", "packed_e8_het12_16_v1")
+            )
+            else "subfp4"
+        )
+        cmd.extend(["--quantization", qm_auto])
+
+    if e8_kv_mode is not None:
+        if not _has_flag(extra_vllm_args, "--kv-cache-dtype"):
+            cmd.extend(["--kv-cache-dtype", e8_kv_mode])
+        if not _has_flag(extra_vllm_args, "--kv-cache-dtype-skip-layers"):
+            cmd.extend(["--kv-cache-dtype-skip-layers", "sliding_window"])
+        if not _has_flag(extra_vllm_args, "--block-size"):
+            cmd.extend(["--block-size", "128"])
+        if not _has_flag(extra_vllm_args, "--attention-backend"):
+            cmd.extend(["--attention-backend", "TRITON_ATTN"])
 
     # 1-flag speculative decoding sugar (`--mtp [N]` / `--dspark [N]` / `--dflash <drafter_repo>`)
     if not _has_flag(extra_vllm_args, "--speculative-config"):
@@ -621,6 +665,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--e8-w2a16",
         action="store_true",
         help="Use exact W2A16 E8 execution (E8_GEMV for B<=4 + <=64 MiB tiled e8_dequant->BF16 matmul for B>4) to eliminate W2A4 activation error on long contexts",
+    )
+    p_srv.add_argument(
+        "--e8-kv",
+        type=str,
+        choices=["e8_k4v2", "e8_k2v2_qjl"],
+        default=None,
+        help="Enable zero-spill Blackwell 2-Bit E8-KV cache (`e8_k4v2` or `e8_k2v2_qjl`; automatically configures HND layout, block-size 128, TRITON_ATTN, and sliding_window skip)",
     )
     p_srv.add_argument(
         "--pad-k3072",

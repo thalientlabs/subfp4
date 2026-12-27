@@ -383,7 +383,7 @@ __global__ void pack_e8_moe_sm120_kernel(
     uint4 * __restrict__ W_a4,                   // [E, N/64, K/128, 4, 32]
     uint16_t * __restrict__ S128_ue_out,         // [E, N/64, K/128, 4, 8]
     __half2 * __restrict__ S128_f16_out,         // [E, N/64, K/128, 4, 8]
-    uint2 * __restrict__ S16_ue_out,             // [E, N/64, K/128, 4, 32]
+    uint2 * __restrict__ S16_ue_out,             // [E, N/64, K/128, 4, 16] (0.500 bpw deduplicated)
     int E, int N, int K
 ) {
     int nt   = blockIdx.x;
@@ -434,14 +434,14 @@ __global__ void pack_e8_moe_sm120_kernel(
         }
     }
 
-    if (S16_ue_out && S16_ue_in) {
-        int r_sel = ((tg & 1) == 0) ? row_lo : row_hi;
+    if (S16_ue_out && S16_ue_in && tg < 2) {
+        int r_sel = (tg == 0) ? row_lo : row_hi;
         const uint8_t *sp = S16_ue_in + ((size_t)e * N + r_sel) * (K >> 4) + gk * 8;
         uint32_t s0 = static_cast<uint32_t>(sp[0]) | (static_cast<uint32_t>(sp[1]) << 8)
                     | (static_cast<uint32_t>(sp[2]) << 16) | (static_cast<uint32_t>(sp[3]) << 24);
         uint32_t s1 = static_cast<uint32_t>(sp[4]) | (static_cast<uint32_t>(sp[5]) << 8)
                     | (static_cast<uint32_t>(sp[6]) << 16) | (static_cast<uint32_t>(sp[7]) << 24);
-        S16_ue_out[(tile_idx * 4 + wid) * 32 + lane] = make_uint2(s0, s1);
+        S16_ue_out[(tile_idx * 4 + wid) * 16 + (g << 1) + tg] = make_uint2(s0, s1);
     }
 }
 
@@ -619,7 +619,7 @@ e8_moe_sm120_gemv_h2_kernel(
     const uint4    *W_base  = W_a4     + exp_nt_g * 128 + wsub * 32 + lane;
     const __half2  *S128f_b = S128_f16 ? (S128_f16 + exp_nt_g * 32  + wsub * 8  + g)    : nullptr;
     const uint16_t *S128u_b = S128_ue  ? (S128_ue  + exp_nt_g * 32  + wsub * 8  + g)    : nullptr;
-    const uint2    *S16u_b  = S16_ue   ? (S16_ue   + exp_nt_g * 128 + wsub * 32 + lane) : nullptr;
+    const uint2    *S16u_b  = S16_ue   ? (S16_ue   + exp_nt_g * 64  + wsub * 16 + (g << 1) + (tg & 1)) : nullptr;
     const uint4    *X_row   = X_f16_u4 + (size_t)in_row * k_u4;
 
     float acc_lo = 0.0f, acc_hi = 0.0f;
@@ -659,7 +659,7 @@ e8_moe_sm120_gemv_h2_kernel(
             acc_lo = fmaf(fl.x + fl.y, sw_lo, acc_lo);
             acc_hi = fmaf(fh.x + fh.y, sw_hi, acc_hi);
         } else {
-            uint2 s_mine = __ldg(S16u_b + (size_t)gk * 128);
+            uint2 s_mine = __ldg(S16u_b + (size_t)gk * 64);
             uint32_t peer_x = __shfl_xor_sync(0xFFFFFFFFu, s_mine.x, 1, 4);
             uint32_t peer_y = __shfl_xor_sync(0xFFFFFFFFu, s_mine.y, 1, 4);
             bool odd_tg = (tg & 1) != 0;
@@ -740,7 +740,7 @@ __global__ void __launch_bounds__(WARPS_N * WARPS_M * 32, (WARPS_N * WARPS_M == 
 e8_moe_streamk_sm120_a4_kernel(
     const uint4 * __restrict__ W_a4,              // [E, N/64, num_g, 4, 32]
     const uint16_t * __restrict__ S128_ue,        // [E, N/64, num_g, 4, 8]
-    const uint2 * __restrict__ S16_ue,            // [E, N/64, num_g, 4, 32]
+    const uint2 * __restrict__ S16_ue,            // [E, N/64, num_g, 4, 16]
     const float * __restrict__ alpha_row,         // [E, N]
     const uint4 * __restrict__ X_fp4_u4,          // [M_rows, K/32]
     const uint4 * __restrict__ X_sf_u4,           // [M_rows, K/256]
@@ -841,7 +841,7 @@ e8_moe_streamk_sm120_a4_kernel(
         size_t base_tile = ((size_t)expert_id * num_nt64 + nt64_i) * num_g;
         const uint4    *W_base   = W_a4 + base_tile * 128 + wsub0 * 32 + lane;
         const uint16_t *S128_b   = S128_ue ? (S128_ue + base_tile * 32  + wsub0 * 8  + g)    : nullptr;
-        const uint2    *S16_b    = S16_ue  ? (S16_ue  + base_tile * 128 + wsub0 * 32 + lane) : nullptr;
+        const uint2    *S16_b    = S16_ue  ? (S16_ue  + base_tile * 64  + wsub0 * 16 + (g << 1) + (tg & 1)) : nullptr;
 
         float acc[RN][NB][4];
         #pragma unroll
@@ -897,7 +897,7 @@ e8_moe_streamk_sm120_a4_kernel(
                 int hi = c64 & 1;
                 const uint4    *W_g   = W_base + (size_t)gk * 128;
                 const uint16_t *S128g = (!IS_GS16) ? (S128_b + (size_t)gk * 32)  : nullptr;
-                const uint2    *S16g  = ( IS_GS16) ? (S16_b  + (size_t)gk * 128) : nullptr;
+                const uint2    *S16g  = ( IS_GS16) ? (S16_b  + (size_t)gk * 64)  : nullptr;
 
                 #pragma unroll
                 for (int rn = 0; rn < RN; ++rn) {
@@ -910,7 +910,7 @@ e8_moe_streamk_sm120_a4_kernel(
                         uint32_t sv  = ((tg & 1) == 0) ? (s16 & 0xFFu) : ((s16 >> 8) & 0xFFu);
                         sfa = sv * 0x01010101u;
                     } else {
-                        uint2 s16_2 = __ldg(S16g + rn * 32);
+                        uint2 s16_2 = __ldg(S16g + rn * 16);
                         sfa = (hi == 0) ? s16_2.x : s16_2.y;
                     }
 
@@ -1087,7 +1087,7 @@ e8_moe_dequant_sm120_to_bf16_kernel(
         sw_lo_128 = ue4m3_byte_to_float(static_cast<uint8_t>(su & 0xFFu)) * ar_lo;
         sw_hi_128 = ue4m3_byte_to_float(static_cast<uint8_t>(su >> 8))    * ar_hi;
     } else {
-        uint2 s_mine = __ldg(&S16_ue[(tile_idx * 4 + wid) * 32 + lane]);
+        uint2 s_mine = __ldg(&S16_ue[(tile_idx * 4 + wid) * 16 + (g << 1) + (tg & 1)]);
         uint32_t peer_x = __shfl_xor_sync(0xFFFFFFFFu, s_mine.x, 1, 4);
         uint32_t peer_y = __shfl_xor_sync(0xFFFFFFFFu, s_mine.y, 1, 4);
         bool odd_tg = (tg & 1) != 0;

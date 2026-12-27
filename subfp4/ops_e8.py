@@ -428,11 +428,10 @@ class SubFP4E8Runtime:
         self.lib, self.ptxas_log = _compile_e8_cu_cached("subfp4_e8_dense.cu", self.arch, verbose_ptxas=verbose_ptxas)
         self._bind()
 
-        # Pre-allocated CUDA-Graph-safe scratch buffers on this device
+        # Lazily-grown CUDA-Graph-safe scratch buffers on this device (avoids pre-allocating unused W2A4 buffers)
         self._bufs: Dict[str, torch.Tensor] = {}
-        self.sk_partials = torch.empty(16 * 1024 * 1024, dtype=torch.float32, device=self.device)
+        self.sk_partials = torch.empty(1, dtype=torch.float32, device=self.device)
         self.tile_counters = torch.zeros(max(65536, 16 * self.num_sms), dtype=torch.int32, device=self.device)
-        self.ensure_act_scratch(4096, 8192)
 
     def _bind(self) -> None:
         L = self.lib
@@ -452,12 +451,13 @@ class SubFP4E8Runtime:
             L.e8_dense_sm103_2sm_ultra.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_int] * 6 + [ctypes.c_void_p]
             L.e8_dequant_sm103_to_bf16.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
 
-    def ensure_act_scratch(self, B: int, K: int, tile_b: int = 8) -> None:
+    def ensure_f16_scratch(self, B: int, K: int) -> None:
         need_f16 = max(16, B) * K
         cf = self._bufs.get("x_f16")
         if cf is None or cf.numel() < need_f16:
             self._bufs["x_f16"] = torch.empty(need_f16, dtype=torch.float16, device=self.device)
 
+    def ensure_fp4_scratch(self, B: int, K: int, tile_b: int = 8) -> None:
         need_fp4 = max(16, B) * (K // 2)
         cx = self._bufs.get("x_fp4")
         if cx is None or cx.numel() < need_fp4:
@@ -476,6 +476,10 @@ class SubFP4E8Runtime:
             cs = self._bufs.get("sfb_swiz")
             if cs is None or cs.numel() < need_sfb:
                 self._bufs["sfb_swiz"] = torch.empty(need_sfb, dtype=torch.int32, device=self.device)
+
+    def ensure_act_scratch(self, B: int, K: int, tile_b: int = 8) -> None:
+        self.ensure_f16_scratch(B, K)
+        self.ensure_fp4_scratch(B, K, tile_b=tile_b)
 
     def ensure_sk_scratch(self, partials_elems: int, counters_elems: int) -> None:
         if self.sk_partials.numel() < partials_elems:
@@ -526,17 +530,16 @@ class SubFP4E8MoERuntime:
         self.e2e_ops = _compile_e2e_ops_cached(self.arch)
         self._bind()
 
-        # Pre-allocated CUDA-Graph-safe scratch buffers on this device
+        # Lazily-grown CUDA-Graph-safe scratch buffers on this device (right-sized per active mode)
         self._bufs: Dict[str, torch.Tensor] = {}
-        max_p_elems = max(
+        self._default_sk_elems = max(
             16 * 1024 * 1024,
             (4 * self.num_sms * 128 * 128) if self.is_sm120 else (4 * self.num_clusters * 256 * 128),
         )
-        self.sk_partials = torch.empty(max_p_elems, dtype=torch.float32, device=self.device)
+        self.sk_partials = torch.empty(1, dtype=torch.float32, device=self.device)
         self.tile_counters = torch.zeros(max(65536, 16 * self.num_sms), dtype=torch.int32, device=self.device)
-        self.ensure_tile_scratch(8192)
-        self.ensure_act_scratch(32768, 4096, 2048)
-        self.ensure_moe_align_scratch(32768)
+        self.ensure_tile_scratch(1024)
+        self.ensure_moe_align_scratch(4096)
 
     def _bind(self) -> None:
         L = self.lib
@@ -568,7 +571,7 @@ class SubFP4E8MoERuntime:
     def ensure_tile_scratch(self, max_tiles: int) -> None:
         cur = self._bufs.get("tile_expert")
         if cur is None or cur.numel() < max_tiles:
-            cap = max(max_tiles, 4096)
+            cap = max(max_tiles, 1024)
             self._bufs["tile_expert"] = torch.empty(cap, dtype=torch.int32, device=self.device)
             self._bufs["tile_row_start"] = torch.empty(cap, dtype=torch.int32, device=self.device)
             self._bufs["tile_row_count"] = torch.empty(cap, dtype=torch.int32, device=self.device)
@@ -577,21 +580,27 @@ class SubFP4E8MoERuntime:
     def ensure_moe_align_scratch(self, max_slots: int) -> None:
         cur = self._bufs.get("moe_sorted_ids")
         if cur is None or cur.numel() < max_slots:
-            cap = max(max_slots, 32768)
+            cap = max(max_slots, 4096)
             self._bufs["moe_sorted_ids"] = torch.empty(cap, dtype=torch.int32, device=self.device)
-            self._bufs["moe_block_experts"] = torch.empty(max(cap // 4, 8192), dtype=torch.int32, device=self.device)
+            self._bufs["moe_block_experts"] = torch.empty(max(cap // 4, 1024), dtype=torch.int32, device=self.device)
             self._bufs["moe_num_blocks"] = torch.zeros(1, dtype=torch.int32, device=self.device)
 
     def ensure_tile_counters(self, need: int) -> None:
         if self.tile_counters.numel() < need:
             self.tile_counters = torch.zeros(need, dtype=torch.int32, device=self.device)
 
-    def ensure_act_scratch(self, max_rows: int, max_k: int, max_tiles: int, sfb_blks: int = 2) -> None:
+    def ensure_sk_scratch(self, partials_elems: Optional[int] = None) -> None:
+        need = self._default_sk_elems if partials_elems is None else max(int(partials_elems), self._default_sk_elems)
+        if self.sk_partials.numel() < need:
+            self.sk_partials = torch.empty(need, dtype=torch.float32, device=self.device)
+
+    def ensure_f16_scratch(self, max_rows: int, max_k: int) -> None:
         need_f16 = max(64, max_rows) * max_k
         cf = self._bufs.get("x_f16")
         if cf is None or cf.numel() < need_f16:
             self._bufs["x_f16"] = torch.empty(need_f16, dtype=torch.float16, device=self.device)
 
+    def ensure_fp4_scratch(self, max_rows: int, max_k: int, max_tiles: int, sfb_blks: int = 2) -> None:
         need_fp4 = max_rows * (max_k // 2)
         cur = self._bufs.get("x_fp4")
         if cur is None or cur.numel() < need_fp4:
@@ -603,6 +612,10 @@ class SubFP4E8MoERuntime:
             cs = self._bufs.get("sfb_swiz")
             if cs is None or cs.numel() < need_sfb:
                 self._bufs["sfb_swiz"] = torch.empty(need_sfb, dtype=torch.int32, device=self.device)
+
+    def ensure_act_scratch(self, max_rows: int, max_k: int, max_tiles: int, sfb_blks: int = 2) -> None:
+        self.ensure_f16_scratch(max_rows, max_k)
+        self.ensure_fp4_scratch(max_rows, max_k, max_tiles, sfb_blks=sfb_blks)
 
     def prepare_grouped_plan(
         self,
@@ -716,7 +729,6 @@ class SubFP4E8W2A8Runtime:
                 "subfp4_e8_w2a8.cu", self.arch, verbose_ptxas=verbose_ptxas
             )
             self._bind()
-            self.ensure_dense_scratch(4096, 8192)
 
     def _bind(self) -> None:
         assert self.lib is not None
@@ -881,7 +893,7 @@ def pack_e8(
             if (group_size == 128 and include_fp16 and not direct_ue)
             else None
         )
-        S16_ue = torch.empty((N // 64, num_g, 4, 32, 2), dtype=torch.int32, device="cuda") if group_size == 16 else None
+        S16_ue = torch.empty((N // 64, num_g, 4, 16, 2), dtype=torch.int32, device="cuda") if group_size == 16 else None
         rt.lib.e8_pack_dense_sm120(
             codes_c.data_ptr(),
             s128_in.data_ptr() if s128_in is not None else 0,
@@ -1041,7 +1053,7 @@ def _e8_gemm_op(
 
     if rt.is_sm120:
         if B <= 4 and bt == 0:
-            rt.ensure_act_scratch(B, K)
+            rt.ensure_f16_scratch(B, K)
             xf16 = rt._bufs["x_f16"]
             rt.lib.e8_prepare_f16(x2d.data_ptr(), rs_ptr, xf16.data_ptr(), B, K, 1 if apply_rht128 else 0, st)
             if is_gs16:
@@ -1071,7 +1083,7 @@ def _e8_gemm_op(
             split_k = max(1, min(min(8, max(1, num_g // 2)), (target + base_ctas - 1) // max(1, base_ctas)))
             if base_ctas >= target:
                 split_k = 1
-        rt.ensure_act_scratch(B, K)
+        rt.ensure_fp4_scratch(B, K)
         if split_k > 1:
             nb = b_tile // 8
             rt.ensure_sk_scratch(num_bt * num_nt * split_k * nb * 512, num_bt * num_nt)
@@ -1092,7 +1104,8 @@ def _e8_gemm_op(
 
     # sm_103a (NVIDIA B300)
     if (B <= 4 and bt == 0) or (K % 256 != 0):
-        rt.ensure_act_scratch(B, K)
+        rt.ensure_f16_scratch(B, K)
+        rt.ensure_sk_scratch((N // 128) * 8 * 4 * 128, max(65536, N // 128))
         xf16 = rt._bufs["x_f16"]
         rt.lib.e8_prepare_f16(x2d.data_ptr(), rs_ptr, xf16.data_ptr(), B, K, 1 if apply_rht128 else 0, st)
         if is_gs16:
@@ -1105,7 +1118,6 @@ def _e8_gemm_op(
             scale_mode = 1
             s128f_p, s128u_p, s16u_p = 0, scales.data_ptr(), 0
         if B <= 4:
-            rt.ensure_sk_scratch((N // 128) * 8 * 4 * 128, max(65536, N // 128))
             rt.lib.e8_dense_sm103_gemv(
                 w_packed.data_ptr(), s128f_p, s128u_p, s16u_p, alpha_row.data_ptr(),
                 xf16.data_ptr(), out.data_ptr(), rt.sk_partials.data_ptr(), rt.tile_counters.data_ptr(),
@@ -1250,7 +1262,7 @@ def _e8_gemm_w2a16_op(
     # Small-batch interactive decode (`B <= 4`): zero-spill native `E8_GEMV` (`W2A16`!)
     if B <= 4:
         out = torch.empty((B, N), dtype=torch.bfloat16, device=x.device)
-        rt.ensure_act_scratch(B, K)
+        rt.ensure_f16_scratch(B, K)
         xf16 = rt._bufs["x_f16"]
         rt.lib.e8_prepare_f16(x2d.data_ptr(), rs_ptr, xf16.data_ptr(), B, K, 1 if apply_rht128 else 0, st)
         s128f_p = scales_f16.data_ptr() if scale_mode == 0 and scales_f16 is not None else 0
@@ -1381,7 +1393,7 @@ def _e8_gemm_w2a8_op(
             rs_ptr = rs_f.data_ptr()
 
     if (B <= 4 and bt == 0) or bt < 0:
-        rt.ensure_act_scratch(B, K)
+        rt.ensure_f16_scratch(B, K)
         xf16 = rt._bufs["x_f16"]
         rt.lib.e8_prepare_f16(x2d.data_ptr(), rs_ptr, xf16.data_ptr(), B, K, 1 if apply_rht128 else 0, st)
         if is_gs16:
@@ -1523,7 +1535,7 @@ def pack_e8_moe(
             if (group_size == 128 and include_fp16 and not direct_ue)
             else None
         )
-        S16_ue = torch.empty((E, N // 64, num_g, 4, 32, 2), dtype=torch.int32, device="cuda") if group_size == 16 else None
+        S16_ue = torch.empty((E, N // 64, num_g, 4, 16, 2), dtype=torch.int32, device="cuda") if group_size == 16 else None
         rt.lib.e8_pack_moe_sm120(
             codes_c.data_ptr(),
             s128_in.data_ptr() if s128_in is not None else 0,
@@ -1672,6 +1684,7 @@ def e8_moe_grouped_gemm_ko(
     st = torch.cuda.current_stream().cuda_stream
 
     if rt.is_sm120:
+        rt.ensure_sk_scratch()
         n_ctas = num_ctas_override if num_ctas_override > 0 else _default_ctas_sm120(rt.num_sms, M_T)
         rt.lib.e8_moe_streamk_sm120_a4(
             w_packed.data_ptr(),
@@ -1686,6 +1699,7 @@ def e8_moe_grouped_gemm_ko(
         )
         return y
 
+    rt.ensure_sk_scratch()
     do_2sm = (N % 256 == 0 and M_T >= 128) if use_2sm is None else (use_2sm and (N % 256 == 0) and M_T >= 64)
     if do_2sm:
         nc = num_ctas_override if num_ctas_override > 0 else rt.num_clusters
@@ -1754,7 +1768,8 @@ def e8_moe_grouped_gemm(
     if rt.is_sm120:
         M_T = int(plan["M_T"]) if plan is not None else select_e8_tile_sm120(M, E, N, mt_override)
         max_tiles = int(plan["max_tiles"]) if plan is not None else _max_grouped_tiles(M, E, M_T)
-        rt.ensure_act_scratch(M, K, max_tiles)
+        rt.ensure_fp4_scratch(M, K, max_tiles)
+        rt.ensure_sk_scratch()
         if plan is not None:
             te, trs, trc, nat = plan["tile_expert"], plan["tile_row_start"], plan["tile_row_count"], plan["num_active_tiles"]
         else:
@@ -1796,7 +1811,8 @@ def e8_moe_grouped_gemm(
         )
 
     sfb_blks = 2 if M_T == 256 else 1
-    rt.ensure_act_scratch(M, K, max_tiles, sfb_blks=sfb_blks)
+    rt.ensure_fp4_scratch(M, K, max_tiles, sfb_blks=sfb_blks)
+    rt.ensure_sk_scratch()
     x_fp4, sfb = rt._bufs["x_fp4"], rt._bufs["sfb_swiz"]
     rt.lib.e8_moe_quant_nvfp4_grouped_swiz_sm103(
         x2d.data_ptr(), rs_ptr, trs.data_ptr(), trc.data_ptr(), nat.data_ptr(), 0,
@@ -1890,7 +1906,7 @@ def _e8_moe_gemm_op(
 
     if e8m.is_sm120:
         if (B <= 4 and bt == 0) or (bt < 0) or (K % 256 != 0):
-            e8m.ensure_act_scratch(B_in, K, 1)
+            e8m.ensure_f16_scratch(B_in, K)
             xf16 = e8m._bufs["x_f16"]
             e8m.lib.e8_moe_prepare_f16(x2d.data_ptr(), rs_ptr, xf16.data_ptr(), B_in, K, 1 if apply_rht128 else 0, st)
             if is_gs16:
@@ -1925,7 +1941,8 @@ def _e8_moe_gemm_op(
             max_blocks = _max_grouped_tiles(M, E, M_T)
             max_slots = max_blocks * M_T
             e8m.ensure_moe_align_scratch(max_slots)
-            e8m.ensure_act_scratch(max_slots, K, max_blocks)
+            e8m.ensure_fp4_scratch(max_slots, K, max_blocks)
+            e8m.ensure_sk_scratch()
             sids = e8m._bufs["moe_sorted_ids"]
             bexp = e8m._bufs["moe_block_experts"]
             nblk = e8m._bufs["moe_num_blocks"]
@@ -1951,7 +1968,8 @@ def _e8_moe_gemm_op(
     else:
         # sm_103a (NVIDIA B300)
         if (B <= 4 and bt == 0) or (bt < 0) or (K % 256 != 0):
-            e8m.ensure_act_scratch(B_in, K, 1)
+            e8m.ensure_f16_scratch(B_in, K)
+            e8m.ensure_sk_scratch()
             e8m.ensure_tile_counters(max(65536, M * (N // 128) * 2))
             xf16 = e8m._bufs["x_f16"]
             e8m.lib.e8_moe_prepare_f16(x2d.data_ptr(), rs_ptr, xf16.data_ptr(), B_in, K, 1 if apply_rht128 else 0, st)
@@ -1997,7 +2015,8 @@ def _e8_moe_gemm_op(
             max_slots = max_blocks * M_T
             sfb_blks = 2 if M_T == 256 else 1
             e8m.ensure_moe_align_scratch(max_slots)
-            e8m.ensure_act_scratch(max_slots, K, max_blocks, sfb_blks=sfb_blks)
+            e8m.ensure_fp4_scratch(max_slots, K, max_blocks, sfb_blks=sfb_blks)
+            e8m.ensure_sk_scratch()
             sids = e8m._bufs["moe_sorted_ids"]
             bexp = e8m._bufs["moe_block_experts"]
             nblk = e8m._bufs["moe_num_blocks"]
@@ -2153,7 +2172,7 @@ def _e8_moe_gemm_w2a8_op(
         use_gemv = (bt < 0) or (bt == 0 and (B <= 4 or (B <= 32 and M <= (E // 2))))
 
     if use_gemv:
-        e8m.ensure_act_scratch(B_in, K, 1)
+        e8m.ensure_f16_scratch(B_in, K)
         xf16 = e8m._bufs["x_f16"]
         e8m.lib.e8_moe_prepare_f16(x2d.data_ptr(), rs_ptr, xf16.data_ptr(), B_in, K, 1 if apply_rht128 else 0, st)
         if is_gs16:
@@ -2189,6 +2208,7 @@ def _e8_moe_gemm_w2a8_op(
         max_blocks = _max_grouped_tiles(M, E, M_T)
         max_slots = max_blocks * M_T
         e8m.ensure_moe_align_scratch(max_slots)
+        e8m.ensure_sk_scratch()
         w2a8.ensure_moe_scratch(max_slots, K)
         sids = e8m._bufs["moe_sorted_ids"]
         bexp = e8m._bufs["moe_block_experts"]

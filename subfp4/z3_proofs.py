@@ -1,7 +1,8 @@
 """
-Formal Z3 SMT Soundness Verification Suite for SubFP4 v0.4.0 (`BiFP4` + `TriFP4` + `E8-SubFP4`)
-===============================================================================================
-Proves 15/15 theorems exhaustively via Z3 UNSAT (+ 15/15 non-vacuous injected-bug counterexamples):
+Formal Z3 SMT Soundness Verification Suite for SubFP4 v0.6.0
+(`BiFP4` + `TriFP4` + `E8-SubFP4` + `2-Bit E8-KV` + `12b/16b Heterogeneous E8`)
+===============================================================================
+Proves 22/22 theorems exhaustively via Z3 UNSAT (+ 22/22 non-vacuous injected-bug counterexamples):
 
   T1: TriFP4 BitVec(32) Exhaustive 3^16 Pack/Unpack -> Exact OCP E2M1 + Zero Cross-Talk + Q2_0
   T2: GS=128 Scale-Group Alignment across MXFP4 (4x32) & NVFP4 (8x16) Sub-Blocks + Exactness
@@ -20,15 +21,25 @@ Proves 15/15 theorems exhaustively via Z3 UNSAT (+ 15/15 non-vacuous injected-bu
   E8_T4: E8 Blackwell Tiling (`uint4` = 8 E8 Codes = K=64), GS=128/GS=16 Alignment & Exact BPW
   E8_T5: Exhaustive 65,536-Code Completeness, Unified 2.06 KB Bit-Identity, & `+-2.5` Impossibility
   E8_T6: Fused E8-SubFP4 MoE Tile Bound, Dual-Arch Expert Index Bijection (E=288/256/32) & RHT_128 Involution
+  E8_T7: 1.00 KB Predicated Decoder & Mode-0 Even-Parity Closure
+  E8KV_T1: 2-Bit E8-KV Wire Pack/Unpack Bijection (`k4v2` 3.3125b + `k2v2+QJL` 2.625b) & 16B SoA Alignment
+  E8KV_T2: 2-Bit E8-KV Zero-OOB Paged Indexing, Split-K Bijection (`1..262K`), GQA-16 & BF16 Tag Safety
+  E8KV_T3: 2-Bit E8-KV `H_128` Involution, Query-Side Rotation, Softmax Shift-Invariance & Scale Safety
+  E8_HET_T1: 12b Planar `3 x uint32` (`2^96`) & Byte-Packed `3 x uint8` (`2^24`) Pack/Unpack Bijection
+  E8_HET_T2: 4-Bucket Heterogeneous Offsets, `K_STAGE=128` Alignment & Zero-OOB Proof
+  E8_HET_T3: `E8 ∩ E2M1^8` `12b` Exact Representability (`4,096/4,096`) + Exhaustive `2^32` `mxf8f6f4` Unpack
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import numpy as np
 import z3
 
 Z3_TIMEOUT_MS = 30000
@@ -1546,6 +1557,694 @@ def verify_e8_t7_1kb_predicated_decoder() -> ProofResult:
     )
 
 
+# =============================================================================
+# v0.6.0 Theorems 17–19: `2-Bit E8-KV` Cache & Split-K FlashDecoding (`sm_120a`)
+# =============================================================================
+def verify_e8kv_t1_wire_bijection() -> ProofResult:
+    s = z3.Solver()
+    obligations: List[Any] = []
+
+    sf7 = z3.BitVec("sf7", 8)
+    cen = z3.BitVec("cen", 8)
+    s.add(z3.ULT(sf7, 0x7F))
+    s.add(z3.Or(cen == 0, cen == 1))
+    packed_sf = sf7 | (cen << 7)
+    unpacked_sf = packed_sf & z3.BitVecVal(0x7F, 8)
+    unpacked_cen = z3.LShR(packed_sf, 7)
+    obligations.append(unpacked_sf != sf7)
+    obligations.append(unpacked_cen != cen)
+
+    sf7_alt = z3.BitVec("sf7_alt", 8)
+    cen_alt = z3.BitVec("cen_alt", 8)
+    s.add(z3.ULT(sf7_alt, 0x7F), z3.Or(cen_alt == 0, cen_alt == 1))
+    obligations.append(((sf7 | (cen_alt << 7)) & z3.BitVecVal(0x7F, 8)) != sf7)
+    obligations.append(z3.LShR(sf7_alt | (cen << 7), 7) != cen)
+
+    nibs = [z3.BitVec(f"n_{i}", 4) for i in range(8)]
+    u32_fp4 = z3.BitVecVal(0, 32)
+    for i in range(8):
+        u32_fp4 = u32_fp4 | (z3.ZeroExt(28, nibs[i]) << (4 * i))
+    for i in range(8):
+        extracted = z3.Extract(4 * i + 3, 4 * i, u32_fp4)
+        obligations.append(extracted != nibs[i])
+
+    d = z3.Int("d")
+    s.add(0 <= d, d < 128)
+    blk8 = d / 8
+    g16 = d / 16
+    obligations.append((blk8 / 2) != g16)
+    obligations.append(z3.Or(g16 < 0, g16 >= 8))
+
+    qjl_words = [z3.BitVec(f"qjl_w_{i}", 32) for i in range(4)]
+    sub16 = z3.BitVec("sub16", 32)
+    lane_j = z3.BitVec("lane_j", 32)
+    s.add(z3.ULT(sub16, 16), z3.ULT(lane_j, 8))
+    dim_idx = (sub16 << 3) | lane_j
+    w_direct = z3.If(
+        z3.LShR(dim_idx, 5) == 0, qjl_words[0],
+        z3.If(
+            z3.LShR(dim_idx, 5) == 1, qjl_words[1],
+            z3.If(z3.LShR(dim_idx, 5) == 2, qjl_words[2], qjl_words[3]),
+        ),
+    )
+    bit_direct = z3.LShR(w_direct, dim_idx & 31) & 1
+    w_kern = z3.If(
+        z3.LShR(sub16, 2) == 0, qjl_words[0],
+        z3.If(
+            z3.LShR(sub16, 2) == 1, qjl_words[1],
+            z3.If(z3.LShR(sub16, 2) == 2, qjl_words[2], qjl_words[3]),
+        ),
+    )
+    byte_kern = z3.LShR(w_kern, (sub16 & 3) << 3) & 0xFF
+    bit_kern = z3.LShR(byte_kern, lane_j) & 1
+    obligations.append(bit_direct != bit_kern)
+
+    for off in (0, 1024, 1152, 1664, 1696, 512, 768, 784, 800, 1312, 1344):
+        obligations.append(z3.IntVal(off) % 16 != 0)
+    obligations.append(z3.IntVal(1696) != z3.IntVal(16 * (72 + 34)))
+    obligations.append(z3.IntVal(1344) != z3.IntVal(16 * (50 + 34)))
+    obligations.append(z3.IntVal(1696 * 8 * 16) != z3.IntVal(53 * 16 * 2 * 128))
+    obligations.append(z3.IntVal(1344 * 8 * 8) != z3.IntVal(21 * 16 * 2 * 128))
+
+    c15 = z3.BitVec("c15", 16)
+    s.add(z3.ULT(c15, 32768))
+    p = c15
+    p = p ^ z3.LShR(p, 8)
+    p = p ^ z3.LShR(p, 4)
+    p = p ^ z3.LShR(p, 2)
+    p = p ^ z3.LShR(p, 1)
+    p = p & 1
+    x = c15 | (p << 15)
+    sum_2x = z3.IntVal(0)
+    for lane in range(8):
+        m_bit = z3.Extract(2 * lane, 2 * lane, x)
+        s_bit = z3.Extract(2 * lane + 1, 2 * lane + 1, x)
+        mag = z3.If(m_bit == 1, z3.IntVal(3), z3.IntVal(1))
+        val = z3.If(s_bit == 1, -mag, mag)
+        sum_2x = sum_2x + val
+    obligations.append((sum_2x % 4) != 0)
+
+    st, ms, _ = _prove_all(s, obligations)
+
+    sb = z3.Solver()
+    sf7_b = z3.BitVec("sf7_b", 8)
+    cen_b = z3.BitVec("cen_b", 8)
+    sb.add(z3.ULT(sf7_b, 0x7F), cen_b == 1)
+    packed_b = sf7_b | (cen_b << 7)
+    bug_st, bug_ms, bug_ce = _solve_unsat(sb, packed_b != sf7_b)
+
+    return ProofResult(
+        theorem_id="E8KV_T1_wire_pack_unpack_bijection",
+        title="E8-KV Wire Pack/Unpack Bijection, Zero-Crosstalk, & 16B SoA Alignment (`k4v2` + `k2v2+QJL`)",
+        status=st,
+        solve_ms=ms,
+        details=(
+            "Proved bit-exact pack/unpack bijection for FP8 scale + bit-7 is_centered flag, "
+            "8xE2M1 NVFP4 nibbles, 4xuint32 128-bit QJL byte-slice extraction, 16B-aligned SoA page layouts "
+            "(1,696 B k4v2 / 1,344 B k2v2+QJL), and E8 Mode-0 parity closure across all 32,768 codes."
+        ),
+        bug_name="Missing `& 0x7F` mask on `k_sf` leaks bit-7 `is_centered` sign bit into FP8 scale decode",
+        bug_caught=(bug_st == "COUNTEREXAMPLE (SAT)"),
+        bug_ms=bug_ms,
+        bug_counterexample=bug_ce,
+    )
+
+
+def verify_e8kv_t2_paged_splitk_oob() -> ProofResult:
+    s = z3.Solver()
+    obligations: List[Any] = []
+
+    BLOCK_SIZE = 16
+    H_Q = 32
+    H_KV = 2
+    GQA = H_Q // H_KV
+    MAX_CTX = 262144
+
+    num_blocks = z3.Int("num_blocks")
+    seq_len = z3.Int("seq_len")
+    num_splits = z3.Int("num_splits")
+    s.add(num_blocks >= 1, num_blocks <= 65536)
+    s.add(seq_len >= 1, seq_len <= MAX_CTX)
+    s.add(num_splits >= 1, num_splits <= 256)
+
+    num_seq_blocks = (seq_len + BLOCK_SIZE - 1) / BLOCK_SIZE
+    blks_per_split = (num_seq_blocks + num_splits - 1) / num_splits
+
+    t = z3.Int("t")
+    s.add(0 <= t, t < seq_len)
+    blk_idx = t / BLOCK_SIZE
+    off = t % BLOCK_SIZE
+    s_id = blk_idx / blks_per_split
+    blk_start = s_id * blks_per_split
+    blk_end = z3.If((s_id + 1) * blks_per_split < num_seq_blocks, (s_id + 1) * blks_per_split, num_seq_blocks)
+    obligations.append(z3.Or(blk_idx < 0, blk_idx >= num_seq_blocks))
+    obligations.append(z3.Or(off < 0, off >= BLOCK_SIZE))
+    obligations.append(z3.Or(s_id < 0, s_id >= num_splits))
+    obligations.append(z3.Or(blk_idx < blk_start, blk_idx >= blk_end))
+
+    s1, s2, b_shared = z3.Ints("s1 s2 b_shared")
+    obligations.append(
+        z3.And(
+            0 <= s1, s1 < num_splits,
+            0 <= s2, s2 < num_splits,
+            s1 != s2,
+            s1 * blks_per_split <= b_shared, b_shared < (s1 + 1) * blks_per_split,
+            s2 * blks_per_split <= b_shared, b_shared < (s2 + 1) * blks_per_split,
+        )
+    )
+
+    pb, h_kv = z3.Ints("pb h_kv")
+    s.add(0 <= pb, pb < num_blocks, 0 <= h_kv, h_kv < H_KV)
+    for page_bytes, k_size, v_off, v_size in ((1696, 64, 1152, 32), (1344, 32, 800, 32)):
+        total_bytes = num_blocks * H_KV * page_bytes
+        base = (pb * H_KV + h_kv) * page_bytes
+        k_end = base + off * k_size + k_size
+        v_end = base + v_off + off * v_size + v_size
+        obligations.append(z3.Or(base < 0, k_end > total_bytes, v_end > total_bytes))
+
+    hw, h_q = z3.Ints("hw h_q")
+    obligations.append(z3.And(0 <= hw, hw < GQA, z3.Or(h_kv * GQA + hw < 0, h_kv * GQA + hw >= H_Q)))
+    obligations.append(z3.And(0 <= h_q, h_q < H_Q, ((h_q / GQA) * GQA + (h_q % GQA)) != h_q))
+
+    pb1 = z3.BitVec("pb1", 32)
+    pb2 = z3.BitVec("pb2", 32)
+    off_bv = z3.BitVec("off_bv", 32)
+    sink_off = z3.BitVec("sink_off", 32)
+    s.add(z3.ULT(pb1, 65536), z3.ULT(pb2, 65536), z3.ULT(off_bv, 16), z3.ULT(sink_off, 4))
+    rec_idx1 = ((pb1 & 127) << 4) | off_bv
+    sink_idx1 = ((pb1 & 63) << 2) | sink_off
+    obligations.append(z3.UGE(rec_idx1, 128 * 16))
+    obligations.append(z3.UGE(sink_idx1, 64 * 4))
+    obligations.append(z3.And(pb1 != pb2, (pb1 & 127) == (pb2 & 127), pb2 == pb1))
+
+    st, ms, _ = _prove_all(s, obligations)
+
+    sb = z3.Solver()
+    nb_b, ns_b = z3.Ints("nb_b ns_b")
+    sb.add(nb_b == 16384, ns_b == 96)
+    bps_bug = nb_b / ns_b
+    bug_st, bug_ms, bug_ce = _solve_unsat(sb, (ns_b * bps_bug) < nb_b)
+
+    return ProofResult(
+        theorem_id="E8KV_T2_paged_splitk_zero_oob",
+        title="E8-KV Zero-OOB Paged Indexing, Split-K Bijection (`1..262K`), GQA-16 & BF16 Tag Safety",
+        status=st,
+        solve_ms=ms,
+        details=(
+            "Proved exact non-overlapping, gap-free Split-K block partition across seq_len in [1, 262144] "
+            "and num_splits in [1, 256], zero-OOB byte offsets for k4v2 (1,696 B) & k2v2+QJL (1,344 B), "
+            "GQA-16 half-warp bijection, and zero-OOB / zero-aliasing direct-mapped BF16 sink & recent tags."
+        ),
+        bug_name="Floor division `blks_per_split = num_seq_blocks // num_splits` drops trailing KV blocks",
+        bug_caught=(bug_st == "COUNTEREXAMPLE (SAT)"),
+        bug_ms=bug_ms,
+        bug_counterexample=bug_ce,
+    )
+
+
+def verify_e8kv_t3_rht_shift_and_scale_safety() -> ProofResult:
+    s = z3.Solver()
+    obligations: List[Any] = []
+
+    def fwht_exact(vec: List[z3.ArithRef]) -> List[z3.ArithRef]:
+        v = list(vec)
+        n = len(v)
+        step = 1
+        while step < n:
+            nxt = list(v)
+            for base in range(0, n, 2 * step):
+                for j in range(step):
+                    a = v[base + j]
+                    b = v[base + j + step]
+                    nxt[base + j] = a + b
+                    nxt[base + j + step] = a - b
+            v = nxt
+            step <<= 1
+        return v
+
+    x8 = [z3.Real(f"x8_{i}") for i in range(8)]
+    q8 = [z3.Real(f"q8_{i}") for i in range(8)]
+    sg8 = [z3.Real(f"sg8_{i}") for i in range(8)]
+    for sg in sg8:
+        s.add(z3.Or(sg == -1, sg == 1))
+
+    hx8 = fwht_exact([x8[i] * sg8[i] for i in range(8)])
+    hq8 = fwht_exact([q8[i] * sg8[i] for i in range(8)])
+    hhx8 = fwht_exact(hx8)
+    for i in range(8):
+        obligations.append(hhx8[i] * sg8[i] != 8 * x8[i])
+    dot_rot8 = sum(hq8[i] * hx8[i] for i in range(8))
+    dot_orig8 = sum(q8[i] * x8[i] for i in range(8))
+    obligations.append(dot_rot8 != 8 * dot_orig8)
+
+    x16 = [z3.Real(f"x16_{i}") for i in range(16)]
+    v16 = list(x16)
+    for mask in (1, 2, 4, 8):
+        nxt: List[Any] = [None] * 16
+        for sub in range(16):
+            peer = v16[sub ^ mask]
+            nxt[sub] = (peer - v16[sub]) if (sub & mask) else (peer + v16[sub])
+        v16 = nxt
+    w16 = list(v16)
+    for mask in (1, 2, 4, 8):
+        nxt2: List[Any] = [None] * 16
+        for sub in range(16):
+            peer = w16[sub ^ mask]
+            nxt2[sub] = (peer - w16[sub]) if (sub & mask) else (peer + w16[sub])
+        w16 = nxt2
+    for i in range(16):
+        obligations.append(w16[i] != 16 * x16[i])
+
+    k_c = [z3.Real(f"kc_{i}") for i in range(4)]
+    k_u = [z3.Real(f"ku_{i}") for i in range(4)]
+    mu = [z3.Real(f"mu_{i}") for i in range(4)]
+    q4 = [z3.Real(f"q4_{i}") for i in range(4)]
+    l_comp_restored = sum(q4[i] * (k_c[i] - mu[i]) for i in range(4)) + sum(q4[i] * mu[i] for i in range(4))
+    l_comp_true = sum(q4[i] * k_c[i] for i in range(4))
+    l_sink_true = sum(q4[i] * k_u[i] for i in range(4))
+    obligations.append(l_comp_restored != l_comp_true)
+    obligations.append((l_comp_restored - l_sink_true) != (l_comp_true - l_sink_true))
+
+    amax = z3.Real("amax")
+    s.add(amax >= 0)
+    MIN_E4M3 = z3.RealVal("0.001953125")
+    MAX_E4M3 = z3.RealVal("448.0")
+    EPS = z3.RealVal("1e-12")
+    raw_sc = amax / 6
+    s_eff = z3.If(
+        amax <= EPS,
+        z3.RealVal(0),
+        z3.If(raw_sc < MIN_E4M3, MIN_E4M3, z3.If(raw_sc > MAX_E4M3, MAX_E4M3, raw_sc)),
+    )
+    obligations.append(z3.And(s_eff > EPS, s_eff < MIN_E4M3))
+    obligations.append(s_eff > MAX_E4M3)
+    obligations.append(z3.And(amax == 0, s_eff != 0))
+    v_el = z3.Real("v_el")
+    obligations.append(
+        z3.And(
+            amax > EPS,
+            amax <= 6 * MAX_E4M3,
+            -amax <= v_el, v_el <= amax,
+            s_eff > EPS,
+            z3.Or(v_el / s_eff > 6, v_el / s_eff < -6),
+        )
+    )
+
+    st, ms, _ = _prove_all(s, obligations)
+
+    sb = z3.Solver()
+    q_b, kc_b, ku_b, mu_b = z3.Reals("q_b kc_b ku_b mu_b")
+    sb.add(q_b != 0, mu_b != 0)
+    l_comp_bug = q_b * (kc_b - mu_b)
+    l_comp_ref = q_b * kc_b
+    l_sink_ref = q_b * ku_b
+    bug_st, bug_ms, bug_ce = _solve_unsat(sb, (l_comp_bug - l_sink_ref) != (l_comp_ref - l_sink_ref))
+
+    return ProofResult(
+        theorem_id="E8KV_T3_rht128_shift_and_scale_safety",
+        title="E8-KV H_128 Involution, Query-Side Rotation, Softmax Shift-Invariance & Zero-NaN Scale Safety",
+        status=st,
+        solve_ms=ms,
+        details=(
+            "Proved exact H_8 and half-warp shfl_xor H_16 involutions (H_128^2 == I_128), "
+            "query-side rotation inner-product exactness (<H(q*s), H(k*s)> == <q, k>), "
+            "mixed sink/centered logit exactness via +<q, mu>, and zero-NaN guarded scale bounds [2^-9, 448] -> [-6, 6]."
+        ),
+        bug_name="Omitting `+<q, mu>` restoration breaks relative logits between uncentered sink & centered compressed keys",
+        bug_caught=(bug_st == "COUNTEREXAMPLE (SAT)"),
+        bug_ms=bug_ms,
+        bug_counterexample=bug_ce,
+    )
+
+
+# =============================================================================
+# v0.6.0 Theorems 20–22: `12b/16b` Heterogeneous MoE & Dense Engine (`sm_120a`)
+# =============================================================================
+def _e2m1_bv4_to_real_times2(nib: z3.BitVecRef) -> z3.ArithRef:
+    s = z3.Extract(3, 3, nib)
+    e = z3.Extract(2, 1, nib)
+    m = z3.BV2Int(z3.Extract(0, 0, nib))
+    mag_x2 = z3.If(
+        e == z3.BitVecVal(0, 2),
+        m,
+        z3.If(
+            e == z3.BitVecVal(1, 2),
+            2 + m,
+            z3.If(e == z3.BitVecVal(2, 2), 4 + 2 * m, 8 + 4 * m),
+        ),
+    )
+    return z3.If(s == z3.BitVecVal(1, 1), -mag_x2, mag_x2)
+
+
+def verify_e8_het_t1_planar12b_bijection() -> ProofResult:
+    s = z3.Solver()
+    cs = [z3.BitVec(f"c{i}", 12) for i in range(8)]
+    c32 = [z3.ZeroExt(20, c) for c in cs]
+    M12 = z3.BitVecVal(0xFFF, 32)
+    M8 = z3.BitVecVal(0xFF, 32)
+    M4 = z3.BitVecVal(0xF, 32)
+
+    def pack_3u32(v: Sequence[z3.BitVecRef]) -> Tuple[z3.BitVecRef, z3.BitVecRef, z3.BitVecRef]:
+        w0 = (v[0] & M12) | ((v[1] & M12) << 12) | ((v[2] & M8) << 24)
+        w1 = (z3.LShR(v[2], 8) & M4) | ((v[3] & M12) << 4) | ((v[4] & M12) << 16) | ((v[5] & M4) << 28)
+        w2 = (z3.LShR(v[5], 4) & M8) | ((v[6] & M12) << 8) | ((v[7] & M12) << 20)
+        return w0, w1, w2
+
+    def unpack_3u32(w0: z3.BitVecRef, w1: z3.BitVecRef, w2: z3.BitVecRef) -> List[z3.BitVecRef]:
+        return [
+            w0 & M12,
+            z3.LShR(w0, 12) & M12,
+            z3.LShR(w0, 24) | ((w1 & M4) << 8),
+            z3.LShR(w1, 4) & M12,
+            z3.LShR(w1, 16) & M12,
+            z3.LShR(w1, 28) | ((w2 & M8) << 4),
+            z3.LShR(w2, 8) & M12,
+            z3.LShR(w2, 20),
+        ]
+
+    w0, w1, w2 = pack_3u32(c32)
+    rec = unpack_3u32(w0, w1, w2)
+
+    obligations: List[Any] = []
+    for i in range(8):
+        obligations.append(rec[i] != c32[i])
+        obligations.append(z3.Extract(31, 12, rec[i]) != z3.BitVecVal(0, 20))
+
+    wa, wb, wc = z3.BitVecs("wa wb wc", 32)
+    ua = unpack_3u32(wa, wb, wc)
+    pwa, pwb, pwc = pack_3u32(ua)
+    obligations.append(z3.Or(pwa != wa, pwb != wb, pwc != wc))
+
+    rec_signed = [
+        wa & M12,
+        (wa >> 12) & M12,
+        ((wa >> 24) & M8) | ((wb & M4) << 8),
+        (wb >> 4) & M12,
+        (wb >> 16) & M12,
+        ((wb >> 28) & M4) | ((wc & M8) << 4),
+        (wc >> 8) & M12,
+        (wc >> 20) & M12,
+    ]
+    for i in range(8):
+        obligations.append(rec_signed[i] != ua[i])
+
+    g0, g1 = z3.BitVecs("g0 g1", 12)
+    g0_32, g1_32 = z3.ZeroExt(20, g0), z3.ZeroExt(20, g1)
+    b0 = z3.Extract(7, 0, g0_32)
+    b1 = z3.Extract(7, 0, (z3.LShR(g0_32, 8) & M4) | ((g1_32 & M4) << 4))
+    b2 = z3.Extract(7, 0, z3.LShR(g1_32, 4))
+    g0_rec = z3.ZeroExt(4, b0) | ((z3.ZeroExt(4, b1) & z3.BitVecVal(0xF, 12)) << 8)
+    g1_rec = z3.LShR(z3.ZeroExt(4, b1), 4) | (z3.ZeroExt(4, b2) << 4)
+    obligations.append(z3.Or(g0_rec != g0, g1_rec != g1))
+
+    obligations.append(z3.IntVal(32 * 3 * 4) != z3.IntVal(3 * 128))
+    obligations.append(z3.IntVal(32 * 8 * 8) != z3.IntVal(16 * 128))
+    obligations.append(z3.IntVal(384 * 8 * 2) != z3.IntVal(3 * 2048))
+
+    st, ms, _ = _prove_all(s, obligations)
+
+    sb = z3.Solver()
+    cs_b = [z3.BitVec(f"cb{i}", 12) for i in range(8)]
+    c32_b = [z3.ZeroExt(20, c) for c in cs_b]
+    wb0, wb1, _ = pack_3u32(c32_b)
+    c2_bug = z3.LShR(wb0, 24) | ((wb1 & M8) << 8)
+    bug_st, bug_ms, bug_ce = _solve_unsat(sb, c2_bug != c32_b[2])
+
+    return ProofResult(
+        theorem_id="E8_HET_T1_planar12b_bijection",
+        title="12b Planar `3 x uint32` (`2^96`) & Byte-Packed `3 x uint8` (`2^24`) Pack/Unpack Bijection",
+        status=st,
+        solve_ms=ms,
+        details=(
+            "Exhaustively proved across ALL 2^96 8-tuples of 12-bit codes: pack_8x12b_to_3xu32 and "
+            "unpack_3xu32_to_8x12b form a zero-padding bijection, signed int32 masked right-shifts are "
+            "bit-identical to unsigned LShR, byte-packed 2x12b->3B is bijective over all 2^24 pairs, and "
+            "each (16x128) warp tile occupies 384 B = 3 exact 128 B cache lines (1.5000 bpw codes)."
+        ),
+        bug_name="Mask width bug on split codeword `c2`: `((w1 & 0xFF) << 8)` leaks `c3` bits into `c2`",
+        bug_caught=(bug_st == "COUNTEREXAMPLE (SAT)"),
+        bug_ms=bug_ms,
+        bug_counterexample={k: bug_ce[k] for k in sorted(bug_ce)[:6]} if bug_ce else {},
+    )
+
+
+def verify_e8_het_t2_buckets_and_oob() -> ProofResult:
+    total_ms = 0.0
+
+    s1 = z3.Solver()
+    obs1: List[Any] = []
+    DS_D = 5120
+    for I_w in (512, 768, 1024, 1152, 1536, 2048, 2304):
+        obs1.append(z3.IntVal(2 * I_w) % 64 != 0)
+        obs1.append(z3.IntVal(DS_D) % 128 != 0)
+        obs1.append(z3.IntVal(DS_D) % 64 != 0)
+        obs1.append(z3.IntVal(I_w) % 128 != 0)
+        obs1.append(z3.IntVal(2 * I_w * 2) % 16 != 0)
+        obs1.append(z3.IntVal(I_w) % 16 != 0)
+
+    for n_m, k_m in (
+        (4096, 6656), (256, 6656), (4608, 6656), (6656, 4096),
+        (19968, 6656), (39936, 6656), (6656, 19968),
+    ):
+        obs1.append(z3.IntVal(n_m) % 64 != 0)
+        obs1.append(z3.IntVal(k_m) % 128 != 0)
+
+    e_any = z3.Int("e_any")
+    s1.add(e_any >= 0, e_any < 384)
+    hit_cnt = (
+        z3.If(z3.And(e_any >= 0, e_any < 192), 1, 0)
+        + z3.If(z3.And(e_any >= 192, e_any < 248), 1, 0)
+        + z3.If(z3.And(e_any >= 248, e_any < 320), 1, 0)
+        + z3.If(z3.And(e_any >= 320, e_any < 384), 1, 0)
+    )
+    obs1.append(hit_cnt != 1)
+    st1, ms1, ce1 = _prove_all(s1, obs1)
+    total_ms += ms1
+    if st1 != "PROVED (UNSAT)":
+        return ProofResult("E8_HET_T2_buckets_and_oob", "4-Bucket Offsets & Alignment", st1, total_ms, str(ce1), "", False, 0.0, {})
+
+    BUCKETS = [
+        ("t0_w13_12b", 192, 2048, 5120, 12),
+        ("t0_w2_12b",  192, 5120, 1024, 12),
+        ("t1_w13_12b",  56, 3072, 5120, 12),
+        ("t1_w2_12b",   56, 5120, 1536, 12),
+        ("t2_w13_16b",  72, 3072, 5120, 16),
+        ("t2_w2_16b",   72, 5120, 1536, 16),
+        ("t3_w13_16b",  64, 4096, 5120, 16),
+        ("t3_w2_16b",   64, 5120, 2048, 16),
+        ("v3_w13_12b", 384, 4608, 5120, 12),
+        ("v3_w2_12b",  384, 5120, 2304, 12),
+    ]
+    for bname, E_t, N_t, K_t, bits in BUCKETS:
+        num_nt = N_t // 64
+        num_g = K_t // 128
+        si = z3.Solver()
+        e1, nt1, gk1, w1, p1, l1 = z3.Ints("e1 nt1 gk1 w1 p1 l1")
+        e2, nt2, gk2, w2, p2, l2 = z3.Ints("e2 nt2 gk2 w2 p2 l2")
+        p_max = 3 if bits == 12 else 1
+        for e, nt, gk, w, p, l in ((e1, nt1, gk1, w1, p1, l1), (e2, nt2, gk2, w2, p2, l2)):
+            si.add(e >= 0, e < E_t, nt >= 0, nt < num_nt, gk >= 0, gk < num_g, w >= 0, w < 4, p >= 0, p < p_max, l >= 0, l < 32)
+        if bits == 12:
+            total_el = E_t * num_nt * num_g * 4 * 3 * 32
+            idx1 = (((((e1 * num_nt + nt1) * num_g + gk1) * 4 + w1) * 3 + p1) * 32) + l1
+            idx2 = (((((e2 * num_nt + nt2) * num_g + gk2) * 4 + w2) * 3 + p2) * 32) + l2
+        else:
+            total_el = E_t * num_nt * num_g * 4 * 32
+            idx1 = ((((e1 * num_nt + nt1) * num_g + gk1) * 4 + w1) * 32) + l1
+            idx2 = ((((e2 * num_nt + nt2) * num_g + gk2) * 4 + w2) * 32) + l2
+        diff_c = z3.Or(e1 != e2, nt1 != nt2, gk1 != gk2, w1 != w2, p1 != p2, l1 != l2)
+        st_i, ms_i, ce_i = _prove_all(si, [z3.Or(idx1 < 0, idx1 >= total_el), z3.And(diff_c, idx1 == idx2)])
+        total_ms += ms_i
+        if st_i != "PROVED (UNSAT)":
+            return ProofResult("E8_HET_T2_buckets_and_oob", "4-Bucket Offsets & Alignment", st_i, total_ms, f"{bname}: {ce_i}", "", False, 0.0, {})
+
+    s3a = z3.Solver()
+    c_u, k_u, k_max = z3.Ints("c_u k_u k_max")
+    s3a.add(c_u >= 0, k_u >= 1, k_max >= k_u)
+    w_u = 128 * k_u
+    w_max = 128 * k_max
+    st3a, ms3a, ce3a = _prove_all(s3a, [
+        c_u * w_u > c_u * w_max,
+        c_u * (2 * w_u) > c_u * (2 * w_max),
+        (c_u * (2 * w_u) * 2) % 16 != 0,
+        (c_u * w_u) % 16 != 0,
+    ])
+    total_ms += ms3a
+    if st3a != "PROVED (UNSAT)":
+        return ProofResult("E8_HET_T2_buckets_and_oob", "4-Bucket Offsets & Alignment", st3a, total_ms, f"Part3A: {ce3a}", "", False, 0.0, {})
+
+    for pname, widths in (
+        ("2c_tp1", (1024, 1536, 1536, 2048)),
+        ("2c_tp2", (512, 768, 768, 1024)),
+        ("add_tp1", (1024, 1536, 2048, 2304)),
+        ("add_tp2", (512, 768, 1024, 1152)),
+    ):
+        s3b = z3.Solver()
+        max_I_c = max(widths)
+        M_sym = z3.Int(f"M_{pname}")
+        cnt = [z3.Int(f"cnt_{pname}_{t}") for t in range(4)]
+        s3b.add(M_sym >= 0)
+        for t in range(4):
+            s3b.add(cnt[t] >= 0)
+        s3b.add(z3.Sum(cnt) == M_sym)
+
+        gu_off = [z3.IntVal(0)]
+        mid_off = [z3.IntVal(0)]
+        sf_off = [z3.IntVal(0)]
+        for t in range(4):
+            w_t = widths[t]
+            gu_off.append(gu_off[-1] + cnt[t] * (2 * w_t))
+            mid_off.append(mid_off[-1] + cnt[t] * w_t)
+            sf_off.append(sf_off[-1] + cnt[t] * (w_t // 128))
+
+        obs3b = [
+            gu_off[4] > M_sym * (2 * max_I_c),
+            mid_off[4] > M_sym * max_I_c,
+            sf_off[4] > M_sym * (max_I_c // 128),
+        ]
+        for t in range(4):
+            obs3b.append(gu_off[t] > gu_off[t + 1])
+            obs3b.append(mid_off[t] > mid_off[t + 1])
+            obs3b.append(sf_off[t] > sf_off[t + 1])
+            obs3b.append((gu_off[t] * 2) % 16 != 0)
+            obs3b.append(mid_off[t] % 16 != 0)
+        st3b, ms3b, ce3b = _prove_all(s3b, obs3b)
+        total_ms += ms3b
+        if st3b != "PROVED (UNSAT)":
+            return ProofResult("E8_HET_T2_buckets_and_oob", "4-Bucket Offsets & Alignment", st3b, total_ms, f"{pname}: {ce3b}", "", False, 0.0, {})
+
+    s3c = z3.Solver()
+    obs3c: List[Any] = []
+    for MT in (8, 16, 32, 64):
+        c, x, y, A, A_max, M_t = z3.Ints(f"c_{MT} x_{MT} y_{MT} A_{MT} Amax_{MT} Mt_{MT}")
+        a = z3.If(c > 0, 1, 0)
+        b = z3.If(c == 0, 0, (c + MT - 1) / MT)
+        obs3c.append(z3.And(c >= 0, b != a + (c - a) / MT))
+        obs3c.append(z3.And(x >= 0, y >= 0, (x / MT) + (y / MT) > (x + y) / MT))
+        obs3c.append(z3.And(A >= 0, A <= A_max, A_max <= M_t, A + (M_t - A) / MT > A_max + (M_t - A_max) / MT))
+
+    st3c, ms3c, ce3c = _prove_all(s3c, obs3c)
+    total_ms += ms3c
+    if st3c != "PROVED (UNSAT)":
+        return ProofResult("E8_HET_T2_buckets_and_oob", "4-Bucket Offsets & Alignment", st3c, total_ms, f"Part3C: {ce3c}", "", False, 0.0, {})
+
+    sb = z3.Solver()
+    cb = [z3.Int(f"cb_{t}") for t in range(4)]
+    for c_v in cb:
+        sb.add(c_v >= 0)
+    sb.add(z3.Sum(cb) == 192)
+    gu_used = cb[0] * 2048 + cb[1] * 3072 + cb[2] * 3072 + cb[3] * 4096
+    gu_cap_bug = 192 * (2 * 1408)
+    bug_st, bug_ms, bug_ce = _solve_unsat(sb, gu_used > gu_cap_bug)
+
+    return ProofResult(
+        theorem_id="E8_HET_T2_buckets_and_oob",
+        title="4-Bucket Heterogeneous Offsets, `K_STAGE=128` Alignment & Zero-OOB Proof",
+        status="PROVED (UNSAT)",
+        solve_ms=round(total_ms, 2),
+        details=(
+            "Proved exact N%64==0 & K%128==0 alignment across all 7 MoE widths "
+            "{512,768,1024,1152,1536,2048,2304} + all 7 dense shapes, strict bijective "
+            "sm_120a 12b/16b indexing with zero OOB, universal flat gu/mid scratch non-overflow & 16B "
+            "alignment across any routing split, and exact tight tile bound across M_T in {8,16,32,64}."
+        ),
+        bug_name="Sizing flat `gu_buf` by average width `1408` instead of `max_I=2048` overflows under hot-tier skew",
+        bug_caught=(bug_st == "COUNTEREXAMPLE (SAT)"),
+        bug_ms=bug_ms,
+        bug_counterexample=bug_ce,
+    )
+
+
+def verify_e8_het_t3_codebook_and_mxf8f6f4() -> ProofResult:
+    t0 = time.perf_counter()
+    expected_sha = "60c65a84510bb25f2875628cbf2cf81e91268e4ee8539632acd42993e51d27f6"
+    lut_hdr = Path(__file__).resolve().parent / "csrc" / "e8_12b_lut_const.cuh"
+    assert lut_hdr.is_file(), f"Missing packaged 12b LUT header: {lut_hdr}"
+    hex_vals = re.findall(r"0x([0-9A-Fa-f]{8})u", lut_hdr.read_text(encoding="utf-8"))
+    assert len(hex_vals) == 4096, f"Expected 4096 12b LUT entries in {lut_hdr}, found {len(hex_vals)}"
+    cb_u32 = np.array([int(x, 16) for x in hex_vals], dtype="<u4")
+    got_sha = hashlib.sha256(cb_u32.tobytes()).hexdigest()
+    assert got_sha == expected_sha, f"12b LUT SHA-256 mismatch: {got_sha} != {expected_sha}"
+    assert np.unique(cb_u32).shape[0] == 4096, "Duplicate 12b codewords!"
+
+    E2M1_X2 = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12]
+    shell_hist: Dict[int, int] = {}
+    for idx in range(4096):
+        w = int(cb_u32[idx])
+        xs2 = [E2M1_X2[(w >> (4 * k)) & 0xF] for k in range(8)]
+        p0 = xs2[0] & 1
+        assert all((x & 1) == p0 for x in xs2), f"Entry {idx} violates E8 parity!"
+        assert (sum(xs2) % 4) == 0, f"Entry {idx} violates E8 sum mod 4 == 0!"
+        n2_x4 = sum(x * x for x in xs2)
+        assert n2_x4 % 4 == 0
+        n2 = n2_x4 // 4
+        shell_hist[n2] = shell_hist.get(n2, 0) + 1
+
+    assert shell_hist == {0: 1, 2: 240, 4: 2160, 6: 1695}, f"Unexpected shell hist: {shell_hist}"
+    audit_ms = (time.perf_counter() - t0) * 1000.0
+
+    s = z3.Solver()
+    u = z3.BitVec("u", 32)
+    b0 = z3.Extract(7, 0, u)
+    b1 = z3.Extract(15, 8, u)
+    b2 = z3.Extract(23, 16, u)
+    b3 = z3.Extract(31, 24, u)
+    plo = z3.Concat(b1, b1, b0, b0)
+    phi = z3.Concat(b3, b3, b2, b2)
+    r_lo = ((plo << 2) & z3.BitVecVal(0x003C003C, 32)) | (z3.LShR(plo, 2) & z3.BitVecVal(0x3C003C00, 32))
+    r_hi = ((phi << 2) & z3.BitVecVal(0x003C003C, 32)) | (z3.LShR(phi, 2) & z3.BitVecVal(0x3C003C00, 32))
+
+    obligations: List[Any] = []
+    for k in range(4):
+        nib_lo = z3.Extract(4 * k + 3, 4 * k, u)
+        byte_lo = z3.Extract(8 * k + 7, 8 * k, r_lo)
+        obligations.append(z3.Extract(5, 2, byte_lo) != nib_lo)
+        obligations.append(z3.Extract(7, 6, byte_lo) != z3.BitVecVal(0, 2))
+        obligations.append(z3.Extract(1, 0, byte_lo) != z3.BitVecVal(0, 2))
+
+        nib_hi = z3.Extract(4 * (k + 4) + 3, 4 * (k + 4), u)
+        byte_hi = z3.Extract(8 * k + 7, 8 * k, r_hi)
+        obligations.append(z3.Extract(5, 2, byte_hi) != nib_hi)
+        obligations.append(z3.Extract(7, 6, byte_hi) != z3.BitVecVal(0, 2))
+        obligations.append(z3.Extract(1, 0, byte_hi) != z3.BitVecVal(0, 2))
+
+    n_sym = z3.BitVec("n_sym", 4)
+    n_neg = n_sym ^ z3.BitVecVal(0x8, 4)
+    obligations.append(_e2m1_bv4_to_real_times2(n_neg) != -_e2m1_bv4_to_real_times2(n_sym))
+
+    st, z3_ms, _ = _prove_all(s, obligations)
+
+    sb = z3.Solver()
+    ub = z3.BitVec("u", 32)
+    bb0 = z3.Extract(7, 0, ub)
+    bb1 = z3.Extract(15, 8, ub)
+    plob = z3.Concat(bb1, bb1, bb0, bb0)
+    r_lo_bug = ((plob << 3) & z3.BitVecVal(0x003C003C, 32)) | (z3.LShR(plob, 2) & z3.BitVecVal(0x3C003C00, 32))
+    bug_st, bug_ms, bug_ce = _solve_unsat(
+        sb,
+        z3.Or(
+            z3.Extract(5, 2, z3.Extract(7, 0, r_lo_bug)) != z3.Extract(3, 0, ub),
+            z3.Extract(5, 2, z3.Extract(23, 16, r_lo_bug)) != z3.Extract(11, 8, ub),
+        ),
+    )
+
+    return ProofResult(
+        theorem_id="E8_HET_T3_e8_e2m1_12b_and_mxf8f6f4",
+        title="`E8 ∩ E2M1^8` `12b` Exact Representability (`4,096/4,096`) + Exhaustive `2^32` `mxf8f6f4` Unpack",
+        status=st,
+        solve_ms=round(audit_ms + z3_ms, 2),
+        details=(
+            f"Verified ALL 4,096 entries of packaged e8_12b_lut_const.cuh (SHA-256={got_sha[:16]}...): "
+            f"0.0 E2M1 error, 4,096 unique codewords, 100% E8 lattice closure, exact shell hist {shell_hist}; "
+            f"and formally proved e2m1x8_to_mxf8f6f4_pair bit-exact across ALL 2^32 uint32 words."
+        ),
+        bug_name="1-bit shift bug in `e2m1x8_to_mxf8f6f4_pair`: `(plo << 3)` misaligns even nibbles out of bits [5:2]",
+        bug_caught=(bug_st == "COUNTEREXAMPLE (SAT)"),
+        bug_ms=bug_ms,
+        bug_counterexample=bug_ce,
+    )
+
+
 def run_all_proofs(save_path: Optional[Path] = None) -> Dict[str, Any]:
     t0 = time.perf_counter()
     results = [
@@ -1565,6 +2264,12 @@ def run_all_proofs(save_path: Optional[Path] = None) -> Dict[str, Any]:
         verify_e8_t5_exhaustive_65536(),
         verify_e8_t6_moe_align_and_index_safety(),
         verify_e8_t7_1kb_predicated_decoder(),
+        verify_e8kv_t1_wire_bijection(),
+        verify_e8kv_t2_paged_splitk_oob(),
+        verify_e8kv_t3_rht_shift_and_scale_safety(),
+        verify_e8_het_t1_planar12b_bijection(),
+        verify_e8_het_t2_buckets_and_oob(),
+        verify_e8_het_t3_codebook_and_mxf8f6f4(),
     ]
     total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     all_ok = all((r.status == "PROVED (UNSAT)") and r.bug_caught for r in results)

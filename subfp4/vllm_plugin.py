@@ -1072,11 +1072,13 @@ class SubFP4TriFP4MoEMethod(FusedMoEMethodBase):
         moe: Any = None,
         w13_group_size: Optional[int] = None,
         w2_group_size: Optional[int] = None,
+        is_mtp: bool = False,
     ) -> None:
         super().__init__(moe)
         self.quant_config = quant_config
         self.w13_group_size = int(w13_group_size) if w13_group_size is not None else int(quant_config.group_size)
         self.w2_group_size = int(w2_group_size) if w2_group_size is not None else int(quant_config.group_size)
+        self.is_mtp = bool(is_mtp)
         self.moe_quant_config = FUSED_MOE_UNQUANTIZED_CONFIG
 
     def get_fused_moe_quant_config(self, layer: nn.Module) -> Any:
@@ -1460,14 +1462,36 @@ class SubFP4E8LinearMethod(LinearMethodBase):
                 else None,
             )
 
-        # Pre-warm dense activation scratch BEFORE CUDA Graph capture to prevent in-capture reallocs
+        # Pre-warm ONLY active-mode dense scratch BEFORE CUDA Graph capture (saves ~0.45 GiB in --e8-w2a16!)
         rt = SubFP4E8Runtime.get()
         max_k_d = max(8192, int(getattr(layer, "subfp4_input_size", 8192)))
-        rt.ensure_act_scratch(8192, max_k_d)
+        trim_env = os.environ.get("SUBFP4_TRIM_DENSE_SCRATCH_M", "").strip()
+        prewarm_b = 4096
+        if trim_env and int(trim_env) > 0:
+            prewarm_b = int(trim_env)
+        else:
+            try:
+                from vllm.config import get_current_vllm_config
+                _vcfg = get_current_vllm_config()
+                if _vcfg is not None and getattr(_vcfg, "scheduler_config", None) is not None:
+                    _mbt = getattr(_vcfg.scheduler_config, "max_num_batched_tokens", None)
+                    if _mbt is not None and int(_mbt) > 0:
+                        prewarm_b = min(8192, max(64, int(_mbt)))
+            except Exception:
+                pass
         if self.quant_config.e8_w2a16:
+            rt.ensure_f16_scratch(16, max_k_d)
             rt.ensure_dequant_scratch(32 * 1024 * 1024)
+            if not rt.is_sm120:
+                rt.ensure_sk_scratch(16 * 1024 * 1024, max(65536, 16 * rt.num_sms))
         elif self.quant_config.e8_w2a8:
-            SubFP4E8W2A8Runtime.get().ensure_dense_scratch(8192, max_k_d)
+            rt.ensure_f16_scratch(16, max_k_d)
+            SubFP4E8W2A8Runtime.get().ensure_dense_scratch(prewarm_b, max_k_d)
+            rt.ensure_sk_scratch(4 * 1024 * 1024, max(65536, 16 * rt.num_sms))
+        else:
+            rt.ensure_f16_scratch(16, max_k_d)
+            rt.ensure_fp4_scratch(prewarm_b, max_k_d)
+            rt.ensure_sk_scratch(16 * 1024 * 1024, max(65536, 16 * rt.num_sms))
 
     def apply(
         self,
@@ -1714,11 +1738,13 @@ class SubFP4E8MoEMethod(FusedMoEMethodBase):
         moe: Any = None,
         w13_group_size: Optional[int] = None,
         w2_group_size: Optional[int] = None,
+        is_mtp: bool = False,
     ) -> None:
         super().__init__(moe)
         self.quant_config = quant_config
         self.w13_group_size = int(w13_group_size) if w13_group_size is not None else int(quant_config.group_size)
         self.w2_group_size = int(w2_group_size) if w2_group_size is not None else int(quant_config.group_size)
+        self.is_mtp = bool(is_mtp)
         self.moe_quant_config = FUSED_MOE_UNQUANTIZED_CONFIG
 
     def get_fused_moe_quant_config(self, layer: nn.Module) -> Any:
@@ -2178,7 +2204,7 @@ class SubFP4E8MoEMethod(FusedMoEMethodBase):
             layer.register_buffer("subfp4_w2_scales_f16", p2.get("scales_f16"))
             layer.register_buffer("subfp4_w2_rht_signs", s2)
 
-        # Pre-warm MoE CUDA-Graph scratch buffers BEFORE capture so zero reallocs occur inside graphs!
+        # Pre-warm ONLY active-mode MoE CUDA-Graph scratch BEFORE capture (saves ~1.12 GiB on 1x96GB + DSpark!)
         e8m = SubFP4E8MoERuntime.get()
         w2_k_pad = int(getattr(layer, "subfp4_w2_k_pad", 0))
         max_k = max(
@@ -2186,11 +2212,31 @@ class SubFP4E8MoEMethod(FusedMoEMethodBase):
             int(getattr(layer, "subfp4_intermediate_size", 2048)) + w2_k_pad,
             4096,
         )
-        e8m.ensure_tile_scratch(8192)
-        e8m.ensure_moe_align_scratch(65536)
-        e8m.ensure_act_scratch(65536, max_k, 8192, sfb_blks=2)
+        if self.is_mtp:
+            max_slots = 4096
+            max_tiles = 1024
+            f16_rows = 64
+        else:
+            max_slots = 65536
+            try:
+                from vllm.config import get_current_vllm_config
+                _vcfg = get_current_vllm_config()
+                if _vcfg is not None and getattr(_vcfg, "scheduler_config", None) is not None:
+                    _mbt = getattr(_vcfg.scheduler_config, "max_num_batched_tokens", None)
+                    if _mbt is not None and int(_mbt) > 0:
+                        max_slots = min(65536, max(8192, int(_mbt) * 8))
+            except Exception:
+                pass
+            max_tiles = min(8192, max(1024, max_slots // 8))
+            f16_rows = 256
+        e8m.ensure_tile_scratch(max_tiles)
+        e8m.ensure_moe_align_scratch(max_slots)
+        e8m.ensure_sk_scratch()
+        e8m.ensure_f16_scratch(f16_rows, max_k)
         if self.quant_config.e8_w2a8:
-            SubFP4E8W2A8Runtime.get().ensure_moe_scratch(65536, max_k)
+            SubFP4E8W2A8Runtime.get().ensure_moe_scratch(max_slots, max_k)
+        else:
+            e8m.ensure_fp4_scratch(max_slots, max_k, max_tiles, sfb_blks=2)
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
 
     def apply(
@@ -2597,6 +2643,7 @@ class SubFP4Config(QuantizationConfig):
                         getattr(layer, "moe_config", None),
                         w13_group_size=self.dspark_group_size,
                         w2_group_size=self.dspark_group_size,
+                        is_mtp=True,
                     )
             if ignored or not self.quantize_moe:
                 if UnquantizedFusedMoEMethod is not None and hasattr(layer, "moe_config"):
@@ -4102,11 +4149,11 @@ def _is_vcfg_subfp4(vllm_config: Any) -> bool:
         return False
     mcfg = getattr(vllm_config, "model_config", None)
     qcfg = getattr(vllm_config, "quant_config", None)
-    if getattr(mcfg, "quantization", None) == "subfp4" or isinstance(qcfg, SubFP4Config):
+    if getattr(mcfg, "quantization", None) in ("subfp4", "subfp4_experimental_12b") or isinstance(qcfg, SubFP4Config):
         return True
     if mcfg is not None:
         hf_qcfg = getattr(getattr(mcfg, "hf_config", None), "quantization_config", None)
-        if isinstance(hf_qcfg, dict) and hf_qcfg.get("quant_method") == "subfp4":
+        if isinstance(hf_qcfg, dict) and hf_qcfg.get("quant_method") in ("subfp4", "subfp4_experimental_12b"):
             return True
     return False
 
@@ -4171,4 +4218,14 @@ def register_vllm_plugin() -> None:
         _patch_glm5next_mtp_config_override()
         _patch_default_model_loader_for_dsv4()
         _ensure_loaded_model_patches()
+        try:
+            from .vllm_e8_kv_plugin import register_e8_kv_vllm_plugin
+            register_e8_kv_vllm_plugin()
+        except Exception:
+            pass
+        try:
+            from .vllm_het12b_plugin import register_het12b_vllm_plugin
+            register_het12b_vllm_plugin()
+        except Exception:
+            pass
     return None

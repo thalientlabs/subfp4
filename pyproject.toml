@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "subfp4"
-version = "0.5.5"
-description = "SubFP4 v0.5.5: 2-Bit E8 Lattice (2.06 bpw, W2A8 mxf8f6f4 + quantized DSpark), TriFP4 (1.58-Bit) & BiFP4 (1-Bit) Inference Engine and vLLM Plugin for NVIDIA Blackwell"
+version = "0.6.0"
+description = "SubFP4 v0.6.0: Zero-Spill Blackwell 12b/16b E8 Lattice Engine, 2-Bit E8-KV Cache (e8_k4v2 / e8_k2v2_qjl), TriFP4, BiFP4 & vLLM Plugin"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "Apache-2.0"}
