@@ -28,7 +28,7 @@ SubFP4 is an Apache-2.0 vLLM plugin and PyTorch CUDA kernel library for NVIDIA B
 Run inside `vllm/vllm-openai:v0.36.0` with GPU access (CUDA 13.2, PyTorch 2.14.0+cu132). Pin vLLM to `0.36.0` because newer builds may change `sm_120a` KV cache defaults.
 
 ```bash
-pip install --no-deps "subfp4==0.6.1"
+pip install --no-deps "subfp4==0.6.2"
 subfp4 verify --deep ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4
 ```
 
@@ -58,7 +58,7 @@ Pass `--gpu-memory-utilization 0.80` on 16 GB desktop cards so vLLM's default `0
 
 ### Consumer 16 GB desktop (`1× RTX 5070 Ti`, Windows 11 + Docker WSL2)
 
-Verified unauthenticated from public PyPI (`subfp4==0.6.1`, `vllm/vllm-openai:v0.36.0`, `--gpu-memory-utilization 0.80`, text-only) after a 249,531-token prompt:
+Verified unauthenticated from public PyPI (`subfp4==0.6.1`; `0.6.2` is a docs/metadata-only patch with identical kernels, `vllm/vllm-openai:v0.36.0`, `--gpu-memory-utilization 0.80`, text-only) after a 249,531-token prompt:
 
 | Configuration | Short decode | 250K decode | Active 250K peak (free VRAM) | 250K energy | Checks |
 |---|---:|---:|---:|---:|---|
@@ -69,7 +69,7 @@ Verified unauthenticated from public PyPI (`subfp4==0.6.1`, `vllm/vllm-openai:v0
 
 ### Same-GPU comparison against dense BF16 (`1× RTX PRO 6000`, 250K prompt)
 
-Dense BF16 requires 57.82 GiB and cannot fit on a 16 GB card, so controlled same-GPU comparisons ran on one 96 GB RTX PRO 6000 (`vLLM 0.36.0`, `subfp4==0.6.0`; identical kernels in `0.6.1`) after a 249,669-token prompt:
+Dense BF16 requires 57.82 GiB and cannot fit on a 16 GB card, so controlled same-GPU comparisons ran on one 96 GB RTX PRO 6000 (`vLLM 0.36.0`, `subfp4==0.6.0`; identical kernels in `0.6.1` and `0.6.2`) after a 249,669-token prompt:
 
 | Configuration | 250K decode | Active 250K peak | 250K TTFT | Decode energy |
 |---|---:|---:|---:|---:|

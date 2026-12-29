@@ -2,6 +2,11 @@
 
 All notable changes to `subfp4` are documented in this file.
 
+## [0.6.2] — 2026-12-29
+
+### Changed
+- PyPI package README and metadata refresh: leads with verified physical consumer 16 GB RTX 5070 Ti serving results (`9.94 GiB` / `57.55 tok/s` at 250K with `5.68 GiB` free), adds `--gpu-memory-utilization 0.80` to the desktop quickstart, and adds 1-bit/sub-12 GB peer benchmark comparisons. Zero CUDA kernel, runtime, or dependency changes vs `0.6.1` and `0.6.0`.
+
 ## [0.6.1] — 2026-12-29
 
 ### Changed
