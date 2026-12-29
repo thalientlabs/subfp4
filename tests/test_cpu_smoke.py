@@ -23,7 +23,7 @@ from subfp4.e8_codebook import (
 
 
 def test_version_and_public_exports() -> None:
-    assert subfp4.__version__ == "0.6.0"
+    assert subfp4.__version__ == "0.6.1"
     for attr in (
         "pack_e8", "e8_gemm", "e8_gemm_w2a8", "e8_gemm_w2a16",
         "e8_moe_gemm", "e8_moe_gemm_w2a8", "e8_dequant", "bifp4_gemm", "trifp4_gemm",

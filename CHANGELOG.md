@@ -2,6 +2,11 @@
 
 All notable changes to `subfp4` are documented in this file.
 
+## [0.6.1] — 2026-12-29
+
+### Changed
+- Documentation and PyPI package metadata refresh (`README.md` and `pyproject.toml`): engine-first summary, Muse-Glimmer-1.5-30B-SubFP4 quickstart, and removal of references to withdrawn checkpoints and internal labels. Zero kernel, runtime, or dependency changes vs `0.6.0`.
+
 ## [0.6.0] — 2026-12-29
 
 ### Added

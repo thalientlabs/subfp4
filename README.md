@@ -28,7 +28,7 @@ SubFP4 is an Apache-2.0 vLLM plugin and PyTorch CUDA kernel library for NVIDIA B
 Run inside `vllm/vllm-openai:v0.36.0` with GPU access (CUDA 13.2, PyTorch 2.14.0+cu132). Pin vLLM to `0.36.0` because newer builds may change `sm_120a` KV cache defaults.
 
 ```bash
-pip install --no-deps "subfp4==0.6.0"
+pip install --no-deps "subfp4==0.6.1"
 subfp4 verify --deep ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4
 ```
 
@@ -56,7 +56,7 @@ For a smaller cache (`9.997 GiB` active peak at 250K), change `--kv-cache-dtype`
 
 **[ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4](https://huggingface.co/ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4)**
 
-Measured in text-only mode on one RTX PRO 6000 (`vLLM 0.36.0`, installed `subfp4==0.6.0` wheel) after a 249,669-token prompt:
+Measured in text-only mode on one RTX PRO 6000 (`vLLM 0.36.0`, verified `subfp4==0.6.0` wheel; `0.6.1` is a metadata/README-only patch with identical kernels) after a 249,669-token prompt:
 
 | Configuration | Decode (tok/s) | Active peak | Decode energy (mJ/tok) |
 |---|---:|---:|---:|
