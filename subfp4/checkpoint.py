@@ -43,6 +43,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file as _st_save_file
 
 PACKED_E8_FORMAT = "packed_e8_v1"
+PACKED_E8_SCALE4_V5_FORMAT = "packed_e8_scale4_v5"
 CANONICAL_CODEBOOK = "E8-E2M1-1KB-RM13"
 
 TOKENIZER_FILENAMES = (
@@ -460,19 +461,33 @@ def verify_e8_checkpoint(
         if sf4_cfg != qcfg:
             warnings.append("subfp4_config.json differs slightly from config.json['quantization_config']")
 
-    if qcfg.get("quant_method") != "subfp4":
-        errors.append(f"quant_method must be 'subfp4', got {qcfg.get('quant_method')!r}")
-    if qcfg.get("mode") != "e8":
-        errors.append(f"mode must be 'e8', got {qcfg.get('mode')!r}")
-    if qcfg.get("format") != PACKED_E8_FORMAT:
-        errors.append(f"format must be {PACKED_E8_FORMAT!r}, got {qcfg.get('format')!r}")
+    fmt_val = str(qcfg.get("format", ""))
+    is_scale4_v5 = fmt_val == PACKED_E8_SCALE4_V5_FORMAT
+    if is_scale4_v5:
+        if qcfg.get("quant_method") not in ("subfp4", "subfp4_e8", "subfp4_muse_v5"):
+            errors.append(
+                f"quant_method must be 'subfp4', 'subfp4_e8', or 'subfp4_muse_v5' for {PACKED_E8_SCALE4_V5_FORMAT}, "
+                f"got {qcfg.get('quant_method')!r}"
+            )
+        if qcfg.get("mode") not in ("e8", "e8_scale4"):
+            errors.append(f"mode must be 'e8' or 'e8_scale4', got {qcfg.get('mode')!r}")
+        lv4 = qcfg.get("scale4_levels")
+        if not isinstance(lv4, (list, tuple)) or len(lv4) != 4:
+            errors.append(f"scale4_levels must be a 4-float list, got {lv4!r}")
+    else:
+        if qcfg.get("quant_method") not in ("subfp4", "subfp4_e8"):
+            errors.append(f"quant_method must be 'subfp4' or 'subfp4_e8', got {qcfg.get('quant_method')!r}")
+        if qcfg.get("mode") != "e8":
+            errors.append(f"mode must be 'e8', got {qcfg.get('mode')!r}")
+        if fmt_val != PACKED_E8_FORMAT:
+            errors.append(f"format must be {PACKED_E8_FORMAT!r}, got {qcfg.get('format')!r}")
+        if str(qcfg.get("scale_dtype", "")).lower() != "ue4m3":
+            errors.append(f"scale_dtype must be 'ue4m3', got {qcfg.get('scale_dtype')!r}")
     if qcfg.get("codebook") != CANONICAL_CODEBOOK:
         errors.append(f"codebook must be {CANONICAL_CODEBOOK!r}, got {qcfg.get('codebook')!r}")
-    gs = int(qcfg.get("group_size", 128))
+    gs = int(qcfg.get("group_size", 16 if is_scale4_v5 else 128))
     if gs not in (16, 128):
         errors.append(f"group_size must be 16 or 128, got {gs}")
-    if str(qcfg.get("scale_dtype", "")).lower() != "ue4m3":
-        errors.append(f"scale_dtype must be 'ue4m3', got {qcfg.get('scale_dtype')!r}")
     apply_rht128 = bool(qcfg.get("apply_rht128", True))
     spine_mxfp8 = bool(qcfg.get("spine_mxfp8", False))
     mxfp4_layers = frozenset(int(x) for x in (qcfg.get("mxfp4_layers") or ()))
@@ -514,28 +529,36 @@ def verify_e8_checkpoint(
     _mxfp4_exp_re = _re.compile(r"(?:^|\.)layers\.(\d+)\.(?:ffn|mlp)\.experts\.(\d+)\.w[123]\.(?:weight|scale|weight_scale)$")
     mxfp4_layers_seen: set[int] = set()
 
+    import struct as _struct
+
     for sf in shard_files:
         try:
-            with safe_open(str(sf), framework="pt", device="cpu") as f:
-                for k in f.keys():
-                    sl = f.get_slice(k)
-                    shp = tuple(int(x) for x in sl.get_shape())
-                    dt = str(sl.get_dtype())
-                    tensor_meta[k] = (shp, dt, sf)
-                    nel = 1
-                    for d in shp:
-                        nel *= d
-                    nb = nel * dtype_bytes.get(dt, 2)
-                    total_bytes += nb
-                    if any(s in k for s in (".e8_", ".w13_e8_", ".w2_e8_")):
-                        e8_bytes += nb
+            with open(sf, "rb") as fh:
+                hdr_len_b = fh.read(8)
+                if len(hdr_len_b) != 8:
+                    raise EOFError("Short safetensors header length")
+                (hdr_len,) = _struct.unpack("<Q", hdr_len_b)
+                hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
+            for k, info in hdr.items():
+                if k == "__metadata__":
+                    continue
+                shp = tuple(int(x) for x in info["shape"])
+                dt = str(info["dtype"])
+                tensor_meta[k] = (shp, dt, sf)
+                nel = 1
+                for d in shp:
+                    nel *= d
+                nb = nel * dtype_bytes.get(dt, 2)
+                total_bytes += nb
+                if any(s in k for s in (".e8_", ".w13_e8_", ".w2_e8_")):
+                    e8_bytes += nb
+                else:
+                    mm = _mxfp4_exp_re.search(k)
+                    if mm is not None:
+                        mxfp4_bytes += nb
+                        mxfp4_layers_seen.add(int(mm.group(1)))
                     else:
-                        mm = _mxfp4_exp_re.search(k)
-                        if mm is not None:
-                            mxfp4_bytes += nb
-                            mxfp4_layers_seen.add(int(mm.group(1)))
-                        else:
-                            spine_bytes += nb
+                        spine_bytes += nb
         except Exception as exc:
             errors.append(f"Failed reading safetensors {sf.name}: {exc}")
 
@@ -561,7 +584,7 @@ def verify_e8_checkpoint(
 
     def _check_group(base: str, tag: str, is_moe: bool) -> None:
         ck = f"{base}.{tag}e8_codes"
-        sk = f"{base}.{tag}e8_scales"
+        sk = f"{base}.{tag}e8_scales_idx4" if is_scale4_v5 else f"{base}.{tag}e8_scales"
         ak = f"{base}.{tag}e8_alpha_row"
         rk = f"{base}.{tag}e8_rht_signs"
         eff_gs = _resolve_proj_gs(base, tag, is_moe)
@@ -583,10 +606,16 @@ def verify_e8_checkpoint(
             errors.append(f"Missing {sk}")
         else:
             s_shp, s_dt, _ = tensor_meta[sk]
-            if s_dt != "U8":
-                errors.append(f"{sk}: expected U8, got {s_dt}")
-            if s_shp != (*lead, N, K // eff_gs):
-                errors.append(f"{sk}: expected {(*lead, N, K // eff_gs)}, got {s_shp}")
+            if is_scale4_v5:
+                if s_dt not in ("U16", "I16"):
+                    errors.append(f"{sk}: expected U16/I16, got {s_dt}")
+                if s_shp != (*lead, N, K // 128):
+                    errors.append(f"{sk}: expected {(*lead, N, K // 128)}, got {s_shp}")
+            else:
+                if s_dt != "U8":
+                    errors.append(f"{sk}: expected U8, got {s_dt}")
+                if s_shp != (*lead, N, K // eff_gs):
+                    errors.append(f"{sk}: expected {(*lead, N, K // eff_gs)}, got {s_shp}")
 
         if ak not in tensor_meta:
             errors.append(f"Missing {ak}")
@@ -622,6 +651,25 @@ def verify_e8_checkpoint(
             for bkey in (f"{base}.w13_bias", f"{base}.w2_bias"):
                 if bkey not in tensor_meta:
                     errors.append(f"Missing {bkey} (gpt_oss_padding.has_expert_bias=True)")
+
+    if is_scale4_v5:
+        q8_weights = [k for k in tensor_meta if k.endswith(".q8_weight")]
+        for qk in q8_weights:
+            base_q = qk[: -len(".q8_weight")]
+            qs = f"{base_q}.q8_scales"
+            w_shp, w_dt, _ = tensor_meta[qk]
+            if w_dt != "I8" or len(w_shp) != 2 or w_shp[1] % 32 != 0:
+                errors.append(f"{qk}: expected 2D I8 with K%32==0, got {w_dt} {w_shp}")
+            if qs not in tensor_meta:
+                errors.append(f"Missing {qs}")
+            else:
+                s_shp, s_dt, _ = tensor_meta[qs]
+                if s_dt != "F16" or s_shp != (w_shp[0], w_shp[1] // 32):
+                    errors.append(f"{qs}: expected F16 {(w_shp[0], w_shp[1] // 32)}, got {s_dt} {s_shp}")
+        if qcfg.get("lm_head_format") == "nvfp4_gs16_r64_archead":
+            for suffix in ("nvfp4_q_packed", "nvfp4_scales", "nvfp4_alpha", "nvfp4_lr_A", "nvfp4_lr_B"):
+                if not any(k.endswith(f".{suffix}") or k == suffix for k in tensor_meta):
+                    errors.append(f"Missing NVFP4+r64 lm_head tensor ending with .{suffix}")
 
     if len(moe_w13_codes) != len(moe_w2_codes):
         errors.append(f"Mismatched MoE w13 ({len(moe_w13_codes)}) vs w2 ({len(moe_w2_codes)}) counts")

@@ -406,15 +406,18 @@ def _cmd_serve(args: argparse.Namespace, extra_vllm_args: List[str]) -> int:
 
     if not _has_flag(extra_vllm_args, "--quantization") and not _has_flag(extra_vllm_args, "-q"):
         qcfg_file = cfg.get("quantization_config") or {}
-        qm_auto = (
-            "subfp4_experimental_12b"
-            if isinstance(qcfg_file, dict)
-            and (
-                qcfg_file.get("quant_method") == "subfp4_experimental_12b"
-                or qcfg_file.get("format") in ("packed_e8_12b_v1", "packed_e8_het12_16_v1")
-            )
-            else "subfp4"
-        )
+        if isinstance(qcfg_file, dict) and (
+            qcfg_file.get("quant_method") == "subfp4_experimental_12b"
+            or qcfg_file.get("format") in ("packed_e8_12b_v1", "packed_e8_het12_16_v1")
+        ):
+            qm_auto = "subfp4_experimental_12b"
+        elif isinstance(qcfg_file, dict) and (
+            qcfg_file.get("quant_method") in ("subfp4_e8", "subfp4_muse_v5")
+            or qcfg_file.get("format") == "packed_e8_scale4_v5"
+        ):
+            qm_auto = "subfp4_e8"
+        else:
+            qm_auto = "subfp4"
         cmd.extend(["--quantization", qm_auto])
 
     if e8_kv_mode is not None:

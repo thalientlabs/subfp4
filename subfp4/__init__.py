@@ -9,6 +9,8 @@ Unified Blackwell inference stack covering consumer/workstation (`sm_120a`) and 
     Unified zero-duplication Dense + Single-Launch Fused MoE + `W2A16` / `W2A8` / `W2A4` + fused `RHT_128`.
   - `12b/16b` Heterogeneous E8 (`1.5625 bpw` 12b + `2.0625 bpw` 16b): Zero-divergence 4-bucket MoE,
     hybrid Dense (`packed_e8_12b_v1`, `packed_e8_het12_16_v1`), & NVMe Engram LRU cache.
+  - `Muse v5` (`packed_e8_scale4_v5`, `4-Level 2.125 bpw` + `Q8_0 GS=32` K/V + `NVFP4+r64` `ARCHead`):
+    Zero-spill `sm_120a` kernels, direct-to-pinned-CPU `embed_tokens`, and init-time RoPE clamping.
   - `2-Bit E8-KV` (`e8_k4v2` `3.3125 bpw` & `e8_k2v2_qjl` `2.625 bpw`): Zero-spill `sm_120a` paged KV
     cache & Split-K GQA FlashDecoding plugin for 262K+ context serving under tight VRAM budgets.
 """
@@ -19,6 +21,7 @@ __version__ = "0.6.0"
 __all__ = [
     "__version__",
     "PACKED_E8_FORMAT",
+    "PACKED_E8_SCALE4_V5_FORMAT",
     "resolve_model_dir",
     "export_e8_checkpoint",
     "verify_e8_checkpoint",
@@ -78,6 +81,16 @@ __all__ = [
     "e8_12b_dense_gemm",
     "e8_het_moe_forward",
     "NVMePreadLRUEngramTable",
+    "MuseV5Runtime",
+    "DEFAULT_SCALE4_LEVELS",
+    "pack_idx4_u16",
+    "unpack_idx4_u16",
+    "pack_e8_scale4_sm120",
+    "e8_scale4_dequant",
+    "e8_scale4_gemm_w2a16",
+    "e8_scale4_gemm_w2a8",
+    "q8_0_linear",
+    "nvfp4_r64_lm_head",
 ]
 
 _E8_EXPORTS = frozenset({
@@ -120,10 +133,27 @@ _E8_HET12B_EXPORTS = frozenset({
 })
 
 
+_MUSE_V5_EXPORTS = frozenset({
+    "MuseV5Runtime",
+    "DEFAULT_SCALE4_LEVELS",
+    "pack_idx4_u16",
+    "unpack_idx4_u16",
+    "pack_e8_scale4_sm120",
+    "e8_scale4_dequant",
+    "e8_scale4_gemm_w2a16",
+    "e8_scale4_gemm_w2a8",
+    "q8_0_linear",
+    "nvfp4_r64_lm_head",
+})
+
+
 def __getattr__(name: str):
-    if name in ("PACKED_E8_FORMAT", "resolve_model_dir", "export_e8_checkpoint", "verify_e8_checkpoint", "append_mtp_shard"):
+    if name in ("PACKED_E8_FORMAT", "PACKED_E8_SCALE4_V5_FORMAT", "resolve_model_dir", "export_e8_checkpoint", "verify_e8_checkpoint", "append_mtp_shard"):
         from . import checkpoint
         return getattr(checkpoint, name)
+    if name in _MUSE_V5_EXPORTS:
+        from . import ops_muse_v5
+        return getattr(ops_muse_v5, name)
     if name in _E8_EXPORTS:
         from . import ops_e8
         return getattr(ops_e8, name)

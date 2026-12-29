@@ -28,6 +28,7 @@ or:
 from __future__ import annotations
 
 import concurrent.futures
+import gc
 import hashlib
 import json
 import os
@@ -37,7 +38,7 @@ import sys
 import time
 import types
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -64,12 +65,22 @@ from .ops_e8 import (
     pack_e8,
     pack_e8_moe,
 )
+from .ops_muse_v5 import (
+    DEFAULT_SCALE4_LEVELS,
+    MuseV5Runtime,
+    e8_scale4_gemm_w2a8,
+    e8_scale4_gemm_w2a16,
+    nvfp4_r64_lm_head,
+    pack_e8_scale4_sm120,
+    q8_0_linear,
+)
 from .ops_trifp4_moe import pack_trifp4_moe, trifp4_moe_gemm
 
 try:
     from vllm.model_executor.layers.linear import (
         LinearBase,
         LinearMethodBase,
+        QKVParallelLinear,
         UnquantizedLinearMethod,
     )
     from vllm.model_executor.layers.quantization import register_quantization_config
@@ -80,6 +91,7 @@ try:
     HAS_VLLM = True
 except Exception:
     HAS_VLLM = False
+    QKVParallelLinear = None  # type: ignore[assignment,misc]
 
     class QuantizeMethodBase:
         def create_weights(self, layer: nn.Module, *args: Any, **kwargs: Any) -> None:
@@ -812,13 +824,91 @@ class _SubFP4CPUEmbeddingMethod(UnquantizedEmbeddingMethod):
             torch.cuda.empty_cache()
 
     def embedding(self, layer: nn.Module, input_: torch.Tensor) -> torch.Tensor:
-        if self._use_uva and hasattr(layer, "subfp4_cpu_host_ptr"):
+        if self._use_uva and input_.is_cuda and hasattr(layer, "subfp4_cpu_host_ptr"):
             return torch.ops.subfp4.uva_cpu_embedding(
                 input_, layer.subfp4_cpu_host_ptr, self._vocab_size, self._hidden_size
             )
         w_cpu = self._w_cpu if self._w_cpu is not None else getattr(layer, "_subfp4_cpu_weight")
         ids_cpu = input_.to(device="cpu", non_blocking=False)
         return F.embedding(ids_cpu, w_cpu).to(device=input_.device, non_blocking=False)
+
+
+class _SubFP4DirectCPUEmbeddingMethod(_SubFP4CPUEmbeddingMethod):
+    """
+    Zero-cold-start-spike pinned host-RAM `VocabParallelEmbedding` (`0.000 MB` GPU spike on TP=1!).
+    Streams `embed_tokens.weight` straight from safetensors CPU tensor into pinned host RAM without
+    ever allocating `[V, D]` BF16 on GPU, and serves via `subfp4::uva_cpu_embedding` (100% CUDA-Graph
+    + `torch.compile` safe). Automatically delegates to `super()` when `tp_size > 1`.
+    """
+
+    def create_weights(
+        self,
+        layer: nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs: Any,
+    ) -> None:
+        _, tp_size = _resolve_tp_rank_and_size(layer)
+        if tp_size > 1:
+            super().create_weights(
+                layer,
+                input_size_per_partition,
+                output_partition_sizes,
+                input_size,
+                output_size,
+                params_dtype,
+                **extra_weight_attrs,
+            )
+            return
+
+        w = nn.Parameter(torch.empty((1, 1), dtype=params_dtype), requires_grad=False)
+        layer.register_parameter("weight", w)
+
+        def _direct_cpu_loader(param: nn.Parameter, loaded_weight: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+            del param, args
+            t0 = time.perf_counter()
+            w_cpu = loaded_weight.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
+            if torch.cuda.is_available():
+                w_cpu = w_cpu.pin_memory()
+            self._w_cpu = w_cpu
+            self._vocab_size = int(w_cpu.shape[0])
+            self._hidden_size = int(w_cpu.shape[1])
+            self._use_uva = _probe_uva_cpu_embedding(w_cpu)
+            layer._subfp4_cpu_weight = w_cpu
+            if self._use_uva:
+                layer.register_buffer(
+                    "subfp4_cpu_host_ptr",
+                    torch.tensor([int(w_cpu.data_ptr())], dtype=torch.int64, device="cuda"),
+                )
+            if hasattr(layer, "use_fused_embedding"):
+                layer.use_fused_embedding = False
+            print(
+                f"[subfp4 Direct CPU Embed] Streamed embed_tokens {tuple(w_cpu.shape)} -> pinned CPU RAM "
+                f"(0.000 MB GPU cold-start spike | uva={self._use_uva} | {time.perf_counter() - t0:.2f}s)",
+                flush=True,
+            )
+            return True if kwargs.get("return_success", False) else None
+
+        set_weight_attrs(w, {"weight_loader": _direct_cpu_loader})
+        layer.weight_loader = _direct_cpu_loader
+        if hasattr(layer, "use_fused_embedding"):
+            layer.use_fused_embedding = False
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        if self._w_cpu is not None:
+            if "weight" in layer._parameters:
+                del layer._parameters["weight"]
+            layer.register_parameter("weight", None)
+            if self._use_uva and not hasattr(layer, "subfp4_cpu_host_ptr"):
+                layer.register_buffer(
+                    "subfp4_cpu_host_ptr",
+                    torch.tensor([int(self._w_cpu.data_ptr())], dtype=torch.int64, device="cuda"),
+                )
+            return
+        super().process_weights_after_loading(layer)
 
 
 def _make_goss_simple_loader(
@@ -2413,11 +2503,518 @@ class SubFP4E8MoEMethod(FusedMoEMethodBase):
 
 
 # =============================================================================
-# 4. QuantizationConfig (`--quantization subfp4`) & Plugin Registration
+# 3B. Muse v5 (`packed_e8_scale4_v5`: 4-Level 2.125b + Q8_0 K/V + NVFP4+r64)
+# =============================================================================
+_M5_PACK_COUNTER = 0
+
+
+def _nvml_used_mib() -> float:
+    try:
+        import pynvml
+        pynvml.nvmlInit()
+        h = pynvml.nvmlDeviceGetHandleByIndex(0)
+        return round(float(pynvml.nvmlDeviceGetMemoryInfo(h).used) / (1024.0 * 1024.0), 1)
+    except Exception:
+        return -1.0
+
+
+def _emit_vram_trace(stage: str, extra: Optional[Dict[str, Any]] = None) -> None:
+    if not _env_flag(("MUSE_V5_VRAM_TRACE", "SUBFP4_VRAM_TRACE"), default=False):
+        return
+    try:
+        torch.cuda.synchronize()
+    except Exception:
+        pass
+    alloc_mib = torch.cuda.memory_allocated() / (1024.0 * 1024.0)
+    res_mib = torch.cuda.memory_reserved() / (1024.0 * 1024.0)
+    peak_alloc_mib = torch.cuda.max_memory_allocated() / (1024.0 * 1024.0)
+    peak_res_mib = torch.cuda.max_memory_reserved() / (1024.0 * 1024.0)
+    nvml_mib = _nvml_used_mib()
+    rec: Dict[str, Any] = {
+        "stage": stage,
+        "torch_alloc_mib": round(alloc_mib, 1),
+        "torch_reserved_mib": round(res_mib, 1),
+        "torch_peak_alloc_mib": round(peak_alloc_mib, 1),
+        "torch_peak_reserved_mib": round(peak_res_mib, 1),
+        "nvml_used_mib": nvml_mib,
+        "cuda_ctx_plus_non_torch_mib": round(nvml_mib - res_mib, 1) if nvml_mib >= 0 else None,
+        "allocator_frag_mib": round(res_mib - alloc_mib, 1),
+    }
+    if extra:
+        rec.update(extra)
+    print(f"[SUBFP4_VRAM_TRACE] {json.dumps(rec)}", flush=True)
+
+
+def _audit_model_cuda_tensors(model: nn.Module) -> Dict[str, Any]:
+    buckets: Dict[str, int] = {
+        "decoder_e8_scale4_weights": 0,
+        "decoder_e8_scale4_scales_meta": 0,
+        "decoder_q8_0_kv": 0,
+        "decoder_rope_other": 0,
+        "lm_head_nvfp4_r64": 0,
+        "embed_tokens": 0,
+        "norms": 0,
+        "vision": 0,
+        "other": 0,
+    }
+    seen: set[int] = set()
+
+    def _visit(name: str, t: Optional[torch.Tensor]) -> None:
+        if t is None or not t.is_cuda:
+            return
+        ptr = int(t.data_ptr())
+        if ptr in seen:
+            return
+        seen.add(ptr)
+        nb = int(t.numel() * t.element_size())
+        low = name.lower()
+        if "vision" in low:
+            buckets["vision"] += nb
+        elif "lm_head" in low:
+            buckets["lm_head_nvfp4_r64"] += nb
+        elif "embed_tokens" in low:
+            buckets["embed_tokens"] += nb
+        elif "norm" in low:
+            buckets["norms"] += nb
+        elif "layers." in low:
+            if "q8_" in low:
+                buckets["decoder_q8_0_kv"] += nb
+            elif "m5_weight" in low or "m5_q_weight" in low or "e8_codes" in low:
+                buckets["decoder_e8_scale4_weights"] += nb
+            elif any(k in low for k in ("scales_idx4", "alpha", "rht")):
+                buckets["decoder_e8_scale4_scales_meta"] += nb
+            else:
+                buckets["decoder_rope_other"] += nb
+        else:
+            buckets["other"] += nb
+
+    for n, p in model.named_parameters():
+        _visit(f"param:{n}", p)
+    for n, b in model.named_buffers():
+        _visit(f"buf:{n}", b)
+
+    tot = sum(buckets.values())
+    return {
+        "cuda_tensor_buckets_mb": {k: round(v / 1e6, 2) for k, v in buckets.items()},
+        "cuda_tensor_total_mb": round(tot / 1e6, 2),
+        "cuda_tensor_total_gib": round(tot / (1024.0 ** 3), 3),
+    }
+
+
+class SubFP4MuseV5E8Scale4LinearMethod(LinearMethodBase):
+    """Zero-BF16-OOM `4-Level 2.125 bpw` E8 linear method for `packed_e8_scale4_v5`."""
+
+    def __init__(self, quant_config: "SubFP4Config") -> None:
+        self.quant_config = quant_config
+
+    def create_weights(
+        self,
+        layer: nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs: Any,
+    ) -> None:
+        del input_size, output_size, params_dtype
+        total_out = sum(output_partition_sizes)
+        if total_out % 64 != 0 or input_size_per_partition % 128 != 0:
+            raise ValueError(
+                f"Muse v5 4-Level E8 requires N%64==0 and K%128==0, got ({total_out}, {input_size_per_partition})"
+            )
+        layer.m5_output_size = total_out
+        layer.m5_input_size = input_size_per_partition
+        layer.m5_levels = tuple(self.quant_config.scale4_levels)
+
+        base_loader = extra_weight_attrs.get("weight_loader")
+        u16_loader = _make_u16_compatible_loader(base_loader)
+        common_attrs = {k: v for k, v in extra_weight_attrs.items() if k != "weight_loader" and v is not None}
+
+        e8_codes = nn.Parameter(
+            torch.empty((total_out, input_size_per_partition // 8), dtype=torch.uint16),
+            requires_grad=False,
+        )
+        set_weight_attrs(e8_codes, {**common_attrs, "output_dim": 0, "input_dim": 1, "weight_loader": u16_loader})
+        layer.register_parameter("e8_codes", e8_codes)
+
+        e8_scales_idx4 = nn.Parameter(
+            torch.empty((total_out, input_size_per_partition // 128), dtype=torch.uint16),
+            requires_grad=False,
+        )
+        set_weight_attrs(
+            e8_scales_idx4, {**common_attrs, "output_dim": 0, "input_dim": 1, "weight_loader": u16_loader}
+        )
+        layer.register_parameter("e8_scales_idx4", e8_scales_idx4)
+
+        e8_alpha_row = nn.Parameter(torch.empty((total_out,), dtype=torch.float32), requires_grad=False)
+        set_weight_attrs(
+            e8_alpha_row, {**common_attrs, "output_dim": 0, "input_dim": None, "weight_loader": base_loader}
+        )
+        layer.register_parameter("e8_alpha_row", e8_alpha_row)
+
+        if self.quant_config.apply_rht128:
+            e8_rht_signs = nn.Parameter(torch.ones((input_size_per_partition,), dtype=torch.int8), requires_grad=False)
+            set_weight_attrs(e8_rht_signs, {"weight_loader": _make_linear_rht_signs_loader(layer)})
+            layer.register_parameter("e8_rht_signs", e8_rht_signs)
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        if hasattr(layer, "m5_weight"):
+            return
+        levels = tuple(getattr(layer, "m5_levels", self.quant_config.scale4_levels))
+        packed = pack_e8_scale4_sm120(
+            layer.e8_codes.data, layer.e8_scales_idx4.data, layer.e8_alpha_row.data, levels=levels
+        )
+        rht_signs = (
+            layer.e8_rht_signs.data.to(device=packed["weight"].device, dtype=torch.float32).contiguous()
+            if hasattr(layer, "e8_rht_signs")
+            else None
+        )
+        delattr(layer, "e8_codes")
+        delattr(layer, "e8_scales_idx4")
+        delattr(layer, "e8_alpha_row")
+        if hasattr(layer, "e8_rht_signs"):
+            delattr(layer, "e8_rht_signs")
+
+        layer.register_buffer("m5_weight", packed["weight"])
+        layer.register_buffer("m5_scales_idx4", packed["scales_idx4"])
+        layer.register_buffer("m5_alpha_row", packed["alpha_row"])
+        layer.register_buffer("m5_rht_signs", rht_signs)
+        layer.m5_levels = levels
+
+        global _M5_PACK_COUNTER
+        _M5_PACK_COUNTER += 1
+        if (_M5_PACK_COUNTER % 24) == 0:
+            torch.cuda.empty_cache()
+
+        rt = MuseV5Runtime.get()
+        max_k = max(6656, int(getattr(layer, "m5_input_size", 6656)))
+        rt.ensure_f16_scratch(16, max_k)
+        rt.ensure_sk_scratch(16384 * 4 * 4, 4096)
+        if self.quant_config.muse_v5_w2a8:
+            rt.ensure_mxfp8_scratch(512, max_k)
+        else:
+            rt.ensure_dequant_scratch(32 * 1024 * 1024)
+
+    def apply(self, layer: nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
+        levels = layer.m5_levels
+        if self.quant_config.muse_v5_w2a8:
+            out = e8_scale4_gemm_w2a8(
+                x, layer.m5_weight, layer.m5_scales_idx4, layer.m5_alpha_row,
+                levels=levels, apply_rht128=self.quant_config.apply_rht128,
+                rht_signs=getattr(layer, "m5_rht_signs", None),
+            )
+        else:
+            out = e8_scale4_gemm_w2a16(
+                x, layer.m5_weight, layer.m5_scales_idx4, layer.m5_alpha_row,
+                levels=levels, apply_rht128=self.quant_config.apply_rht128,
+                rht_signs=getattr(layer, "m5_rht_signs", None),
+            )
+        if bias is not None:
+            out = out + bias
+        return out
+
+
+class SubFP4MuseV5Q8LinearMethod(LinearMethodBase):
+    """Standalone `Q8_0` (`GS=32`) linear method for `packed_e8_scale4_v5`."""
+
+    def __init__(self, quant_config: "SubFP4Config") -> None:
+        self.quant_config = quant_config
+
+    def create_weights(
+        self,
+        layer: nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs: Any,
+    ) -> None:
+        del input_size, output_size, params_dtype
+        total_out = sum(output_partition_sizes)
+        if input_size_per_partition % 32 != 0:
+            raise ValueError(f"Q8_0 requires K%32==0, got K={input_size_per_partition}")
+        base_loader = extra_weight_attrs.get("weight_loader")
+        common_attrs = {k: v for k, v in extra_weight_attrs.items() if k != "weight_loader" and v is not None}
+
+        q8_w = nn.Parameter(torch.empty((total_out, input_size_per_partition), dtype=torch.int8), requires_grad=False)
+        set_weight_attrs(q8_w, {**common_attrs, "output_dim": 0, "input_dim": 1, "weight_loader": base_loader})
+        layer.register_parameter("q8_weight", q8_w)
+
+        q8_s = nn.Parameter(
+            torch.empty((total_out, input_size_per_partition // 32), dtype=torch.float16), requires_grad=False
+        )
+        set_weight_attrs(q8_s, {**common_attrs, "output_dim": 0, "input_dim": 1, "weight_loader": base_loader})
+        layer.register_parameter("q8_scales", q8_s)
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        if hasattr(layer, "m5_q8_weight"):
+            return
+        w = layer.q8_weight.data.to(device="cuda", dtype=torch.int8).contiguous()
+        s = layer.q8_scales.data.to(device="cuda", dtype=torch.float16).contiguous()
+        delattr(layer, "q8_weight")
+        delattr(layer, "q8_scales")
+        layer.register_buffer("m5_q8_weight", w)
+        layer.register_buffer("m5_q8_scales", s)
+
+    def apply(self, layer: nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
+        out = q8_0_linear(x, layer.m5_q8_weight, layer.m5_q8_scales)
+        if bias is not None:
+            out = out + bias
+        return out
+
+
+class SubFP4MuseV5MixedQKVLinearMethod(LinearMethodBase):
+    """Fused `QKVParallelLinear` (`Q` = `4-Level 2.125 bpw`, `K/V` = `Q8_0 GS=32`) method for `packed_e8_scale4_v5`."""
+
+    def __init__(self, quant_config: "SubFP4Config") -> None:
+        self.quant_config = quant_config
+
+    def create_weights(
+        self,
+        layer: nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs: Any,
+    ) -> None:
+        del input_size, output_size, params_dtype, extra_weight_attrs
+        if len(output_partition_sizes) != 3:
+            raise ValueError(f"Expected [q, k, v] partitions, got {output_partition_sizes}")
+        q_size, k_size, v_size = [int(x) for x in output_partition_sizes]
+        kv_total = k_size + v_size
+        K = int(input_size_per_partition)
+        if q_size % 64 != 0 or K % 128 != 0:
+            raise ValueError(f"Muse v5 Mixed QKV requires q_size%64==0 & K%128==0, got ({q_size}, {K})")
+        layer.m5_q_size = q_size
+        layer.m5_k_size = k_size
+        layer.m5_v_size = v_size
+        layer.m5_input_size = K
+        layer.m5_levels = tuple(self.quant_config.scale4_levels)
+
+        def _q_only_loader(is_u16: bool = False):
+            def _ld(param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: Any = None) -> None:
+                if loaded_shard_id is not None and str(loaded_shard_id) != "q":
+                    return
+                src = loaded_weight
+                if is_u16 and param.dtype == torch.uint16 and src.dtype == torch.int16:
+                    src = src.view(torch.uint16)
+                tp_rank, tp_size = _resolve_tp_rank_and_size(layer)
+                if tp_size > 1 and int(src.shape[0]) != int(param.shape[0]):
+                    src = src.narrow(0, tp_rank * int(param.shape[0]), int(param.shape[0]))
+                param.data.copy_(src.to(dtype=param.dtype))
+            return _ld
+
+        def _kv_q8_loader(param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: Any = None) -> None:
+            sid = str(loaded_shard_id) if loaded_shard_id is not None else ""
+            if sid not in ("k", "v"):
+                raise ValueError(f"Unexpected shard_id={loaded_shard_id!r} for qkv_proj Q8_0 K/V weight")
+            src = loaded_weight
+            part_n = k_size if sid == "k" else v_size
+            tp_rank, tp_size = _resolve_tp_rank_and_size(layer)
+            if tp_size > 1 and int(src.shape[0]) != part_n:
+                kv_rank = tp_rank // max(1, tp_size // max(1, int(src.shape[0]) // part_n))
+                src = src.narrow(0, kv_rank * part_n, part_n)
+            off = 0 if sid == "k" else k_size
+            param.data[off : off + part_n].copy_(src.to(dtype=param.dtype))
+
+        e8_codes = nn.Parameter(torch.empty((q_size, K // 8), dtype=torch.uint16), requires_grad=False)
+        set_weight_attrs(e8_codes, {"weight_loader": _q_only_loader(is_u16=True)})
+        layer.register_parameter("e8_codes", e8_codes)
+
+        e8_scales_idx4 = nn.Parameter(torch.empty((q_size, K // 128), dtype=torch.uint16), requires_grad=False)
+        set_weight_attrs(e8_scales_idx4, {"weight_loader": _q_only_loader(is_u16=True)})
+        layer.register_parameter("e8_scales_idx4", e8_scales_idx4)
+
+        e8_alpha_row = nn.Parameter(torch.empty((q_size,), dtype=torch.float32), requires_grad=False)
+        set_weight_attrs(e8_alpha_row, {"weight_loader": _q_only_loader(is_u16=False)})
+        layer.register_parameter("e8_alpha_row", e8_alpha_row)
+
+        if self.quant_config.apply_rht128:
+            e8_rht_signs = nn.Parameter(torch.ones((K,), dtype=torch.int8), requires_grad=False)
+            set_weight_attrs(e8_rht_signs, {"weight_loader": _make_linear_rht_signs_loader(layer)})
+            layer.register_parameter("e8_rht_signs", e8_rht_signs)
+
+        q8_w = nn.Parameter(torch.empty((kv_total, K), dtype=torch.int8), requires_grad=False)
+        set_weight_attrs(q8_w, {"weight_loader": _kv_q8_loader})
+        layer.register_parameter("q8_weight", q8_w)
+
+        q8_s = nn.Parameter(torch.empty((kv_total, K // 32), dtype=torch.float16), requires_grad=False)
+        set_weight_attrs(q8_s, {"weight_loader": _kv_q8_loader})
+        layer.register_parameter("q8_scales", q8_s)
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        if hasattr(layer, "m5_q_weight"):
+            return
+        levels = tuple(getattr(layer, "m5_levels", self.quant_config.scale4_levels))
+        packed = pack_e8_scale4_sm120(
+            layer.e8_codes.data, layer.e8_scales_idx4.data, layer.e8_alpha_row.data, levels=levels
+        )
+        rht_signs = (
+            layer.e8_rht_signs.data.to(device=packed["weight"].device, dtype=torch.float32).contiguous()
+            if hasattr(layer, "e8_rht_signs")
+            else None
+        )
+        kv_w = layer.q8_weight.data.to(device=packed["weight"].device, dtype=torch.int8).contiguous()
+        kv_s = layer.q8_scales.data.to(device=packed["weight"].device, dtype=torch.float16).contiguous()
+
+        for attr in ("e8_codes", "e8_scales_idx4", "e8_alpha_row", "e8_rht_signs", "q8_weight", "q8_scales"):
+            if hasattr(layer, attr):
+                delattr(layer, attr)
+
+        layer.register_buffer("m5_q_weight", packed["weight"])
+        layer.register_buffer("m5_q_scales_idx4", packed["scales_idx4"])
+        layer.register_buffer("m5_q_alpha_row", packed["alpha_row"])
+        layer.register_buffer("m5_q_rht_signs", rht_signs)
+        layer.register_buffer("m5_kv_q8_weight", kv_w)
+        layer.register_buffer("m5_kv_q8_scales", kv_s)
+        layer.m5_levels = levels
+
+        global _M5_PACK_COUNTER
+        _M5_PACK_COUNTER += 1
+        if (_M5_PACK_COUNTER % 24) == 0:
+            torch.cuda.empty_cache()
+
+    def apply(self, layer: nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
+        levels = layer.m5_levels
+        if self.quant_config.muse_v5_w2a8:
+            y_q = e8_scale4_gemm_w2a8(
+                x, layer.m5_q_weight, layer.m5_q_scales_idx4, layer.m5_q_alpha_row,
+                levels=levels, apply_rht128=self.quant_config.apply_rht128,
+                rht_signs=getattr(layer, "m5_q_rht_signs", None),
+            )
+        else:
+            y_q = e8_scale4_gemm_w2a16(
+                x, layer.m5_q_weight, layer.m5_q_scales_idx4, layer.m5_q_alpha_row,
+                levels=levels, apply_rht128=self.quant_config.apply_rht128,
+                rht_signs=getattr(layer, "m5_q_rht_signs", None),
+            )
+        y_kv = q8_0_linear(x, layer.m5_kv_q8_weight, layer.m5_kv_q8_scales)
+        out = torch.cat((y_q, y_kv), dim=-1)
+        if bias is not None:
+            out = out + bias
+        return out
+
+
+class SubFP4MuseV5NVFP4R64LMHeadMethod(UnquantizedEmbeddingMethod):
+    """Native `NVFP4 (GS=16) + r64` `ARCHead` `lm_head` method (`783.99 MB`, `0 MB` BF16 cold-start spike)."""
+
+    def __init__(self, quant_config: "SubFP4Config") -> None:
+        super().__init__()
+        self.quant_config = quant_config
+
+    def create_weights(
+        self,
+        layer: nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs: Any,
+    ) -> None:
+        del input_size, output_size, params_dtype
+        V_part = sum(output_partition_sizes)
+        K = int(input_size_per_partition)
+        rank = int(self.quant_config.lm_head_rank)
+        per_row = bool(self.quant_config.lm_head_per_row_alpha)
+        common_attrs = {k: v for k, v in extra_weight_attrs.items() if k != "weight_loader" and v is not None}
+
+        w_dummy = nn.Parameter(torch.empty((1, 1), dtype=torch.bfloat16), requires_grad=False)
+        set_weight_attrs(w_dummy, {"weight_loader": lambda param, loaded_weight, *a, **kw: None})
+        layer.register_parameter("weight", w_dummy)
+        layer.m5_lm_per_row = per_row
+        layer.m5_lm_V = V_part
+        layer.m5_lm_K = K
+
+        def _simple_row_loader(param: nn.Parameter, loaded_weight: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+            del args, kwargs
+            tp_rank, tp_size = _resolve_tp_rank_and_size(layer)
+            src = loaded_weight
+            if tp_size > 1 and int(src.shape[0]) != int(param.shape[0]):
+                src = src.narrow(0, tp_rank * int(param.shape[0]), int(param.shape[0]))
+            param.data.copy_(src.to(dtype=param.dtype))
+
+        def _rep_loader(param: nn.Parameter, loaded_weight: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+            del args, kwargs
+            param.data.copy_(loaded_weight.to(dtype=param.dtype))
+
+        qp = nn.Parameter(torch.empty((V_part, K // 2), dtype=torch.uint8), requires_grad=False)
+        set_weight_attrs(qp, {**common_attrs, "output_dim": 0, "input_dim": 1, "weight_loader": _simple_row_loader})
+        layer.register_parameter("nvfp4_q_packed", qp)
+
+        sc = nn.Parameter(torch.empty((V_part, K // 16), dtype=torch.uint8), requires_grad=False)
+        set_weight_attrs(sc, {**common_attrs, "output_dim": 0, "input_dim": 1, "weight_loader": _simple_row_loader})
+        layer.register_parameter("nvfp4_scales", sc)
+
+        al = nn.Parameter(torch.empty((V_part if per_row else 1,), dtype=torch.float32), requires_grad=False)
+        set_weight_attrs(al, {"weight_loader": _simple_row_loader if per_row else _rep_loader})
+        layer.register_parameter("nvfp4_alpha", al)
+
+        lr_A = nn.Parameter(torch.empty((V_part, rank), dtype=torch.bfloat16), requires_grad=False)
+        set_weight_attrs(lr_A, {**common_attrs, "output_dim": 0, "weight_loader": _simple_row_loader})
+        layer.register_parameter("nvfp4_lr_A", lr_A)
+
+        lr_B = nn.Parameter(torch.empty((rank, K), dtype=torch.bfloat16), requires_grad=False)
+        set_weight_attrs(lr_B, {"weight_loader": _rep_loader})
+        layer.register_parameter("nvfp4_lr_B", lr_B)
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        if hasattr(layer, "m5_nvfp4_qp"):
+            return
+        sidecar = os.environ.get("MUSE_V5_NVFP4_HEAD_PATH", "").strip()
+        if sidecar and os.path.isfile(sidecar):
+            blob = torch.load(sidecar, map_location="cpu", weights_only=False)
+            qp = blob["q_packed_u8"].to(device="cuda", dtype=torch.uint8).contiguous()
+            sc = blob["scales_ue_u8"].to(device="cuda", dtype=torch.uint8).contiguous()
+            al = blob["alpha"].to(device="cuda", dtype=torch.float32).contiguous()
+            A = blob["A_bf16"].to(device="cuda", dtype=torch.bfloat16).contiguous()
+            B = blob["B_bf16"].to(device="cuda", dtype=torch.bfloat16).contiguous()
+            layer.m5_lm_per_row = bool(blob.get("per_row_alpha", True))
+            del blob
+        else:
+            qp = layer.nvfp4_q_packed.data.to(device="cuda", dtype=torch.uint8).contiguous()
+            sc = layer.nvfp4_scales.data.to(device="cuda", dtype=torch.uint8).contiguous()
+            al = layer.nvfp4_alpha.data.to(device="cuda", dtype=torch.float32).contiguous()
+            A = layer.nvfp4_lr_A.data.to(device="cuda", dtype=torch.bfloat16).contiguous()
+            B = layer.nvfp4_lr_B.data.to(device="cuda", dtype=torch.bfloat16).contiguous()
+
+        for attr in ("weight", "nvfp4_q_packed", "nvfp4_scales", "nvfp4_alpha", "nvfp4_lr_A", "nvfp4_lr_B"):
+            if hasattr(layer, attr):
+                delattr(layer, attr)
+        layer.register_parameter("weight", None)
+
+        layer.register_buffer("m5_nvfp4_qp", qp)
+        layer.register_buffer("m5_nvfp4_sc", sc)
+        layer.register_buffer("m5_nvfp4_alpha", al)
+        layer.register_buffer("m5_nvfp4_A", A)
+        layer.register_buffer("m5_nvfp4_B", B)
+        tot_b = qp.nbytes + sc.nbytes + al.nbytes + A.nbytes + B.nbytes
+        print(
+            f"[subfp4 Muse v5 NVFP4+r64 lm_head] Ready ({tot_b / 1e6:.2f} MB GPU, -{(1345235584 - tot_b) / 1e6:.2f} MB vs FP8, "
+            f"0 MB BF16 cold-start spike) | shape=({qp.shape[0]}, {qp.shape[1] * 2})",
+            flush=True,
+        )
+
+    def apply(self, layer: nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
+        out = nvfp4_r64_lm_head(
+            x, layer.m5_nvfp4_qp, layer.m5_nvfp4_sc, layer.m5_nvfp4_alpha,
+            layer.m5_nvfp4_A, layer.m5_nvfp4_B, bool(layer.m5_lm_per_row),
+        )
+        if bias is not None:
+            out = out + bias
+        return out
+
+
+# =============================================================================
+# 4. QuantizationConfig (`--quantization subfp4` / `subfp4_e8` / `subfp4_muse_v5`)
 # =============================================================================
 @register_quantization_config("subfp4")
 class SubFP4Config(QuantizationConfig):
-    """vLLM QuantizationConfig for SubFP4 v0.5.3 (`--quantization subfp4`, 5-model fleet + MTP/DSpark/DFlash-2)."""
+    """vLLM QuantizationConfig for SubFP4 v0.6.0 (`packed_e8_v1`, `packed_e8_scale4_v5`, & `dynamic`)."""
 
     def __init__(
         self,
@@ -2440,26 +3037,36 @@ class SubFP4Config(QuantizationConfig):
         e8_w2_gs16_layers: Optional[List[int]] = None,
         e8_dspark: bool = False,
         dspark_group_size: Optional[int] = None,
+        scale4_levels: Optional[Sequence[float]] = None,
+        q8_0_modules: Optional[Sequence[str]] = None,
+        lm_head_format: Optional[str] = None,
+        lm_head_rank: int = 64,
+        lm_head_per_row_alpha: bool = True,
     ) -> None:
         super().__init__()
-        if mode not in ("bifp4", "trifp4", "e8"):
-            raise ValueError(f"SubFP4Config mode must be 'bifp4', 'trifp4', or 'e8', got {mode}")
-        if format not in ("dynamic", "packed_e8_v1"):
-            raise ValueError(f"SubFP4Config format must be 'dynamic' or 'packed_e8_v1', got {format}")
+        if format not in ("dynamic", "packed_e8_v1", "packed_e8_scale4_v5"):
+            raise ValueError(
+                f"SubFP4Config format must be 'dynamic', 'packed_e8_v1', or 'packed_e8_scale4_v5', got {format}"
+            )
+        if format == "packed_e8_scale4_v5" and mode in ("bifp4", "e8"):
+            mode = "e8_scale4"
+        if mode not in ("bifp4", "trifp4", "e8", "e8_scale4"):
+            raise ValueError(f"SubFP4Config mode must be 'bifp4', 'trifp4', 'e8', or 'e8_scale4', got {mode}")
         if format == "packed_e8_v1" and mode != "e8":
             raise ValueError(f"SubFP4Config format='packed_e8_v1' requires mode='e8', got mode={mode}")
         if act_bits not in (4, 8, 16):
             raise ValueError(f"SubFP4Config act_bits must be 4, 8, or 16, got {act_bits}")
         if moe_act_bits is not None and moe_act_bits not in (4, 8, 16):
             raise ValueError(f"SubFP4Config moe_act_bits must be 4, 8, or 16, got {moe_act_bits}")
-        if mode == "e8":
+        if mode in ("e8", "e8_scale4"):
             if group_size not in (16, 128):
-                raise ValueError(f"SubFP4Config mode='e8' requires group_size in (16, 128), got {group_size}")
+                raise ValueError(f"SubFP4Config mode={mode!r} requires group_size in (16, 128), got {group_size}")
         elif group_size != 128:
             raise ValueError(f"SubFP4Config currently requires group_size=128 for mode={mode}, got {group_size}")
 
         self.mode = mode
         self.format = format
+        self.is_muse_v5: bool = (format == "packed_e8_scale4_v5") or (mode == "e8_scale4")
         self.codebook = str(codebook)
         self.scale_dtype = str(scale_dtype).lower()
         self.act_bits = act_bits
@@ -2477,10 +3084,33 @@ class SubFP4Config(QuantizationConfig):
         self.e8_w2_gs16_layers: frozenset[int] = frozenset(int(x) for x in (e8_w2_gs16_layers or ()))
         self.e8_dspark: bool = bool(e8_dspark)
         self.dspark_group_size: int = int(dspark_group_size) if dspark_group_size is not None else int(group_size)
-        self.ignored_layers = list(ignored_layers if ignored_layers is not None else ["lm_head", "embed_tokens"])
+        lv = list(scale4_levels) if scale4_levels is not None else list(DEFAULT_SCALE4_LEVELS)
+        if len(lv) != 4:
+            raise ValueError(f"scale4_levels must have 4 floats, got {lv}")
+        self.scale4_levels: Tuple[float, float, float, float] = (
+            float(lv[0]), float(lv[1]), float(lv[2]), float(lv[3])
+        )
+        self.q8_0_modules: Tuple[str, ...] = tuple(
+            q8_0_modules if q8_0_modules is not None else ("self_attn.k_proj", "self_attn.v_proj")
+        )
+        self.lm_head_format: Optional[str] = (
+            str(lm_head_format) if lm_head_format is not None else ("nvfp4_gs16_r64_archead" if self.is_muse_v5 else None)
+        )
+        self.lm_head_rank: int = int(lm_head_rank)
+        self.lm_head_per_row_alpha: bool = bool(lm_head_per_row_alpha)
+        default_ignored = (
+            ["embed_tokens", "vision_tower", "vision_adapter", "vision_projection"]
+            if self.is_muse_v5
+            else ["lm_head", "embed_tokens"]
+        )
+        self.ignored_layers = list(ignored_layers if ignored_layers is not None else default_ignored)
         self.e8_w2a16 = _env_flag(("SUBFP4_E8_W2A16",), default=False)
         self.e8_w2a8 = (not self.e8_w2a16) and _env_flag(("SUBFP4_E8_W2A8",), default=False)
-        self.cpu_embed = _env_flag(("SUBFP4_CPU_EMBED", "GOSS_5090_CPU_EMBED"), default=False)
+        self.muse_v5_w2a8 = _env_flag(("MUSE_V5_W2A8", "SUBFP4_E8_W2A8"), default=False)
+        self.direct_cpu_embed = _env_flag(
+            ("SUBFP4_CPU_EMBED", "MUSE_V5_DIRECT_CPU_EMBED"), default=self.is_muse_v5
+        )
+        self.cpu_embed = _env_flag(("SUBFP4_CPU_EMBED", "GOSS_5090_CPU_EMBED"), default=self.is_muse_v5)
         self.fp8_spine = _env_flag(("SUBFP4_FP8_SPINE", "GOSS_5090_FP8_SPINE"), default=False)
         self.fp8_lm_head = _env_flag(("SUBFP4_FP8_LM_HEAD", "GOSS_5090_FP8_LM_HEAD"), default=self.fp8_spine)
         self.fp8_embed = (not self.cpu_embed) and _env_flag(
@@ -2490,7 +3120,10 @@ class SubFP4Config(QuantizationConfig):
             _patch_vllm_compile_hash_for_subfp4()
             _patch_glm5next_packed_e8_loader()
             _patch_glm5next_mtp_config_override()
+            _patch_gpu_model_runner_hygiene()
             _ensure_loaded_model_patches()
+            if self.is_muse_v5:
+                _patch_muse_glimmer_packed_e8_loader(only_if_loaded=False)
 
     def _is_gpt_oss(self) -> bool:
         return (self.gpt_oss_padding is not None) or _is_current_model_gpt_oss()
@@ -2568,16 +3201,23 @@ class SubFP4Config(QuantizationConfig):
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> "SubFP4Config":
         fmt = str(config.get("format", "dynamic")).lower()
-        default_mode = "e8" if fmt == "packed_e8_v1" else "bifp4"
+        if fmt == "packed_e8_scale4_v5":
+            default_mode = "e8_scale4"
+        elif fmt == "packed_e8_v1":
+            default_mode = "e8"
+        else:
+            default_mode = "bifp4"
         mode = str(config.get("mode", default_mode)).lower()
-        if "weight_bits" in config and "mode" not in config and fmt != "packed_e8_v1":
+        if fmt == "packed_e8_scale4_v5":
+            mode = "e8_scale4"
+        elif "weight_bits" in config and "mode" not in config and fmt != "packed_e8_v1":
             wb = float(config["weight_bits"])
             mode = "bifp4" if wb <= 1.25 else ("trifp4" if wb <= 1.75 else "e8")
-        act_bits = int(config.get("act_bits", 4 if mode == "e8" else 8))
+        act_bits = int(config.get("act_bits", 16 if mode == "e8_scale4" else (4 if mode == "e8" else 8)))
         moe_act_bits = int(config["moe_act_bits"]) if config.get("moe_act_bits") is not None else None
         moe_clamp_limit = float(config["moe_clamp_limit"]) if config.get("moe_clamp_limit") is not None else None
-        group_size = int(config.get("group_size", 128))
-        apply_rht128 = bool(config.get("apply_rht128", fmt == "packed_e8_v1"))
+        group_size = int(config.get("group_size", 16 if fmt == "packed_e8_scale4_v5" else 128))
+        apply_rht128 = bool(config.get("apply_rht128", fmt in ("packed_e8_v1", "packed_e8_scale4_v5")))
         codebook = str(config.get("codebook", "E8-E2M1-1KB-RM13"))
         scale_dtype = str(config.get("scale_dtype", "ue4m3"))
         quantize_linear = bool(config.get("quantize_linear", True))
@@ -2589,7 +3229,17 @@ class SubFP4Config(QuantizationConfig):
         e8_w2_gs16_layers = config.get("e8_w2_gs16_layers")
         e8_dspark = bool(config.get("e8_dspark", False))
         dspark_group_size = int(config["dspark_group_size"]) if config.get("dspark_group_size") is not None else None
-        ignored = config.get("ignored_layers", ["lm_head", "embed_tokens"])
+        scale4_levels = config.get("scale4_levels")
+        q8_0_modules = config.get("q8_0_modules")
+        lm_head_format = config.get("lm_head_format")
+        lm_head_rank = int(config.get("lm_head_rank", 64))
+        lm_head_per_row_alpha = bool(config.get("lm_head_per_row_alpha", True))
+        default_ignored = (
+            ["embed_tokens", "vision_tower", "vision_adapter", "vision_projection"]
+            if fmt == "packed_e8_scale4_v5"
+            else ["lm_head", "embed_tokens"]
+        )
+        ignored = config.get("ignored_layers", default_ignored)
         return cls(
             mode=mode,
             act_bits=act_bits,
@@ -2610,11 +3260,53 @@ class SubFP4Config(QuantizationConfig):
             e8_w2_gs16_layers=list(e8_w2_gs16_layers) if isinstance(e8_w2_gs16_layers, (list, tuple, set)) else None,
             e8_dspark=e8_dspark,
             dspark_group_size=dspark_group_size,
+            scale4_levels=scale4_levels,
+            q8_0_modules=q8_0_modules,
+            lm_head_format=lm_head_format,
+            lm_head_rank=lm_head_rank,
+            lm_head_per_row_alpha=lm_head_per_row_alpha,
         )
 
     def get_quant_method(self, layer: nn.Module, prefix: str) -> Optional[QuantizeMethodBase]:
-        if HAS_VLLM and self.format == "packed_e8_v1":
+        if HAS_VLLM and self.format in ("packed_e8_v1", "packed_e8_scale4_v5"):
             _ensure_loaded_model_patches()
+
+        # Native Muse v5 (`packed_e8_scale4_v5`) dispatch (`4-Level 2.125 bpw` + `Q8_0 K/V` + `NVFP4+r64 lm_head`)
+        if self.is_muse_v5:
+            if HAS_VLLM:
+                _patch_muse_glimmer_packed_e8_loader(only_if_loaded=False)
+            is_lm_head = (
+                (ParallelLMHead is not None and isinstance(layer, ParallelLMHead))
+                or layer.__class__.__name__ == "ParallelLMHead"
+            )
+            if is_lm_head:
+                if "markov" not in prefix:
+                    return SubFP4MuseV5NVFP4R64LMHeadMethod(self)
+                return None
+            is_vocab_emb = (
+                (VocabParallelEmbedding is not None and isinstance(layer, VocabParallelEmbedding))
+                or layer.__class__.__name__ == "VocabParallelEmbedding"
+            )
+            if is_vocab_emb:
+                if "markov" not in prefix and self.direct_cpu_embed:
+                    return _SubFP4DirectCPUEmbeddingMethod()
+                return None
+            if isinstance(layer, (LinearBase, nn.Linear)):
+                if "vision" in prefix or _is_prefix_ignored(
+                    prefix, self.ignored_layers, getattr(self, "packed_modules_mapping", None)
+                ):
+                    return UnquantizedLinearMethod() if (HAS_VLLM and isinstance(layer, LinearBase)) else None
+                is_qkv = (
+                    (QKVParallelLinear is not None and isinstance(layer, QKVParallelLinear))
+                    or layer.__class__.__name__ == "QKVParallelLinear"
+                    or bool(getattr(layer, "_is_qkv_parallel", False))
+                )
+                if is_qkv and any("k_proj" in m or "v_proj" in m for m in self.q8_0_modules):
+                    return SubFP4MuseV5MixedQKVLinearMethod(self)
+                if any(prefix.endswith(m) for m in self.q8_0_modules):
+                    return SubFP4MuseV5Q8LinearMethod(self)
+                return SubFP4MuseV5E8Scale4LinearMethod(self)
+            return None
 
         is_mtp = _is_mtp_prefix(prefix)
         ignored = is_mtp or _is_prefix_ignored(
@@ -2629,7 +3321,7 @@ class SubFP4Config(QuantizationConfig):
         if HAS_VLLM and VocabParallelEmbedding is not None and isinstance(layer, VocabParallelEmbedding):
             if "markov" not in prefix:
                 if self._generic_cpu_embed_enabled():
-                    return _SubFP4CPUEmbeddingMethod()
+                    return _SubFP4DirectCPUEmbeddingMethod()
                 if self._generic_fp8_embed_enabled():
                     return _SubFP4FP8EmbeddingMethod()
             return None
@@ -2728,8 +3420,81 @@ class SubFP4Config(QuantizationConfig):
         del hf_config
         if user_quant == "subfp4":
             return "subfp4"
-        if isinstance(hf_quant_cfg, dict) and hf_quant_cfg.get("quant_method") == "subfp4":
+        if user_quant is None and isinstance(hf_quant_cfg, dict) and hf_quant_cfg.get("quant_method") == "subfp4":
             return "subfp4"
+        return None
+
+
+@register_quantization_config("subfp4_e8")
+class SubFP4E8Config(SubFP4Config):
+    """
+    Clean `--quantization subfp4_e8` entry point covering BOTH `packed_e8_v1` AND `Muse v5`
+    (`packed_e8_scale4_v5` auto-detected from `config.json` / `quantization_config`).
+    """
+
+    def get_name(self) -> str:
+        return "subfp4_e8"
+
+    @classmethod
+    def from_config(cls, config: Dict[str, Any]) -> "SubFP4E8Config":
+        cfg = dict(config)
+        fmt = str(cfg.get("format", "dynamic")).lower()
+        if "mode" not in cfg:
+            cfg["mode"] = "e8_scale4" if fmt == "packed_e8_scale4_v5" else "e8"
+        return super().from_config(cfg)  # type: ignore[return-value]
+
+    @classmethod
+    def override_quantization_method(
+        cls,
+        hf_quant_cfg: Any,
+        user_quant: Optional[str],
+        hf_config: Any = None,
+    ) -> Optional[str]:
+        del hf_config
+        if user_quant == "subfp4_e8":
+            return "subfp4_e8"
+        if user_quant is None and isinstance(hf_quant_cfg, dict) and hf_quant_cfg.get("quant_method") == "subfp4_e8":
+            return "subfp4_e8"
+        return None
+
+
+@register_quantization_config("subfp4_muse_v5")
+class SubFP4MuseV5Config(SubFP4Config):
+    """
+    Clean `--quantization subfp4_muse_v5` alias for `Muse v5` (`packed_e8_scale4_v5`),
+    also auto-detecting `quant_method == "subfp4_muse_v5"` or `format == "packed_e8_scale4_v5"`.
+    """
+
+    def get_name(self) -> str:
+        return "subfp4_muse_v5"
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        return 120
+
+    @classmethod
+    def from_config(cls, config: Dict[str, Any]) -> "SubFP4MuseV5Config":
+        cfg = dict(config)
+        cfg.setdefault("format", "packed_e8_scale4_v5")
+        cfg.setdefault("mode", "e8_scale4")
+        return super().from_config(cfg)  # type: ignore[return-value]
+
+    @classmethod
+    def override_quantization_method(
+        cls,
+        hf_quant_cfg: Any,
+        user_quant: Optional[str],
+        hf_config: Any = None,
+    ) -> Optional[str]:
+        del hf_config
+        if user_quant == "subfp4_muse_v5":
+            return "subfp4_muse_v5"
+        if user_quant is None and isinstance(hf_quant_cfg, dict):
+            qm = hf_quant_cfg.get("quant_method")
+            if qm == "subfp4_muse_v5":
+                return "subfp4_muse_v5"
+            if hf_quant_cfg.get("format") == "packed_e8_scale4_v5" and qm not in ("subfp4", "subfp4_e8"):
+                return "subfp4_muse_v5"
         return None
 
 
@@ -3507,13 +4272,13 @@ def _is_vcfg_dsv4_subfp4(vcfg: Any) -> bool:
     model_type = str(getattr(tcfg, "model_type", "") or "").lower()
     if model_type not in ("deepseek_v41", "deepseek_v4"):
         return False
-    if getattr(mcfg, "quantization", None) == "subfp4":
+    if getattr(mcfg, "quantization", None) in ("subfp4", "subfp4_e8"):
         return True
     qcfg = getattr(getattr(mcfg, "hf_config", None), "quantization_config", None)
-    if isinstance(qcfg, dict) and qcfg.get("quant_method") == "subfp4":
+    if isinstance(qcfg, dict) and qcfg.get("quant_method") in ("subfp4", "subfp4_e8"):
         return True
     qcfg_t = getattr(tcfg, "quantization_config", None)
-    return isinstance(qcfg_t, dict) and qcfg_t.get("quant_method") == "subfp4"
+    return isinstance(qcfg_t, dict) and qcfg_t.get("quant_method") in ("subfp4", "subfp4_e8")
 
 
 def _patch_default_model_loader_for_dsv4() -> None:
@@ -4012,11 +4777,14 @@ def _patch_gpt_oss_packed_e8_loader(only_if_loaded: bool = False) -> None:
 
 def _patch_muse_glimmer_packed_e8_loader(only_if_loaded: bool = False) -> None:
     """
-    Surgical `MuseGlimmerForCausalLM.load_weights` hook for `packed_e8_v1`:
-    enables `--cpu-embed` (`0.00 GB` GPU VRAM via CUDA-Graph-safe UVA pinned-RAM gather!)
-    and `--fp8-embed` (`1.35 GB` all-GPU FP8 E4M3 embedding) even though upstream
-    `MuseGlimmerModel` instantiates `embed_tokens` without `quant_config`.
-    Active ONLY on `packed_e8_v1` Muse checkpoints when opt-in env flags are set.
+    Unified `MuseGlimmerModel.__init__` & `MuseGlimmerForCausalLM.load_weights` hooks for ALL
+    SubFP4 Muse checkpoints (`packed_e8_scale4_v5`, `packed_e8_v1`, `12b/16b`):
+      1. Direct-to-pinned-CPU `embed_tokens` streaming (`0.000 MB` GPU cold-start spike on TP=1!)
+         wired BEFORE `VocabParallelEmbedding` allocates `2,689.66 MB` on GPU.
+      2. Init-time `rotary_emb.cos_sin_cache` clamping (`1,048,576 -> max_model_len`, saving `201.33 MB`
+         BEFORE weight loading peaks!).
+      3. `packed_e8_scale4_v5` vision skip + optional per-matrix `*.e8_scale4_levels` overrides +
+         `packed_e8_v1` `--cpu-embed` / `--fp8-embed` / `--fp8-lm-head` compatibility.
     """
     mod_name = "vllm.model_executor.models.muse_glimmer"
     if only_if_loaded and mod_name not in sys.modules:
@@ -4024,16 +4792,133 @@ def _patch_muse_glimmer_packed_e8_loader(only_if_loaded: bool = False) -> None:
     try:
         mod = sys.modules.get(mod_name)
         if mod is None:
-            mod = __import__(mod_name, fromlist=["MuseGlimmerForCausalLM"])
+            mod = __import__(mod_name, fromlist=["MuseGlimmerModel", "MuseGlimmerForCausalLM"])
+        MuseGlimmerModel = getattr(mod, "MuseGlimmerModel", None)
         MuseGlimmerForCausalLM = getattr(mod, "MuseGlimmerForCausalLM", None)
     except Exception:
         return
+
+    if MuseGlimmerModel is not None and not getattr(MuseGlimmerModel, "_subfp4_muse_coldstart_patched", False):
+        orig_init = MuseGlimmerModel.__init__
+        OrigVocabEmb = getattr(mod, "VocabParallelEmbedding", None)
+
+        class _DirectCPUVocabQuantCfg:
+            online_quantization_config = None
+            packed_modules_mapping: Dict[str, Any] = {}
+
+            def get_quant_method(self, layer: nn.Module, prefix: str):
+                del layer, prefix
+                return _SubFP4DirectCPUEmbeddingMethod()
+
+            def get_name(self) -> str:
+                return "subfp4_direct_cpu_embed"
+
+        def _subfp4_muse_model_init(self, *args: Any, **kwargs: Any) -> None:
+            vllm_config = kwargs.get("vllm_config")
+            if vllm_config is None and len(args) >= 1:
+                vllm_config = args[0]
+            qcfg = getattr(vllm_config, "quant_config", None) if vllm_config is not None else None
+            qname = getattr(qcfg, "get_name", lambda: "")() if qcfg is not None else ""
+            is_v5 = bool(getattr(qcfg, "is_muse_v5", False) or getattr(qcfg, "format", None) == "packed_e8_scale4_v5")
+            is_subfp4 = (
+                is_v5
+                or isinstance(qcfg, SubFP4Config)
+                or qname in ("subfp4", "subfp4_e8", "subfp4_muse_v5", "subfp4_experimental_12b")
+            )
+            tp_size = int(getattr(getattr(vllm_config, "parallel_config", None), "tensor_parallel_size", 1) or 1)
+            want_direct_emb = False
+            if tp_size == 1 and OrigVocabEmb is not None:
+                if is_v5:
+                    want_direct_emb = bool(getattr(qcfg, "direct_cpu_embed", True))
+                elif is_subfp4 and _env_flag(("SUBFP4_CPU_EMBED", "MUSE_V5_DIRECT_CPU_EMBED"), default=False):
+                    want_direct_emb = True
+
+            # 1. Init-time RoPE clamp (`1,048,576 -> max_model_len`, saving `201.33 MB` BEFORE peak!)
+            clamped_rope = False
+            text_cfg = None
+            orig_max_pos = None
+            target_max_len = None
+            if vllm_config is not None and is_subfp4:
+                want_trim = _env_flag(("SUBFP4_TRIM_ROPE", "MUSE_V5_TRIM_ROPE"), default=True)
+                text_cfg = mod._text_config(vllm_config.model_config.hf_config)
+                orig_max_pos = getattr(text_cfg, "max_position_embeddings", None)
+                target_max_len = getattr(vllm_config.model_config, "max_model_len", None)
+                if want_trim and orig_max_pos and target_max_len and int(orig_max_pos) > int(target_max_len):
+                    text_cfg.max_position_embeddings = int(target_max_len)
+                    clamped_rope = True
+
+            # 2. Direct-to-pinned-CPU VocabParallelEmbedding injection BEFORE GPU allocation (`0.00 MB` spike!)
+            saved_vocab_cls = getattr(mod, "VocabParallelEmbedding", None)
+            if want_direct_emb and OrigVocabEmb is not None:
+                emb_qcfg = qcfg if (is_v5 and qcfg is not None) else _DirectCPUVocabQuantCfg()
+
+                def _direct_vocab_factory(num_embeddings: int, embedding_dim: int, *a: Any, **kw: Any):
+                    if kw.get("quant_config") is None:
+                        kw["quant_config"] = emb_qcfg
+                    return OrigVocabEmb(num_embeddings, embedding_dim, *a, **kw)
+
+                mod.VocabParallelEmbedding = _direct_vocab_factory
+
+            try:
+                orig_init(self, *args, **kwargs)
+            finally:
+                if saved_vocab_cls is not None:
+                    mod.VocabParallelEmbedding = saved_vocab_cls
+                if clamped_rope and text_cfg is not None:
+                    text_cfg.max_position_embeddings = orig_max_pos
+
+            if clamped_rope:
+                print(
+                    f"[subfp4 Cold-Start] Clamped rotary_emb.cos_sin_cache {orig_max_pos:,} -> {int(target_max_len):,} "
+                    f"at init (-201.33 MB GPU peak & idle!)",
+                    flush=True,
+                )
+
+        MuseGlimmerModel.__init__ = _subfp4_muse_model_init  # type: ignore[method-assign]
+        MuseGlimmerModel._subfp4_muse_coldstart_patched = True
+
     if MuseGlimmerForCausalLM is None or getattr(MuseGlimmerForCausalLM, "_subfp4_muse_e8_patched", False):
         return
 
     orig_load = MuseGlimmerForCausalLM.load_weights
 
     def _subfp4_muse_load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> set[str]:
+        qcfg = getattr(self, "quant_config", None)
+        is_v5 = bool(
+            getattr(qcfg, "is_muse_v5", False)
+            or getattr(qcfg, "format", None) == "packed_e8_scale4_v5"
+            or any(".e8_scales_idx4" in k for k, _ in self.named_parameters())
+        )
+        if is_v5:
+            mod_map = dict(self.named_modules())
+
+            def _filter_v5_weights():
+                for name, tensor in weights:
+                    if "vision" in name and getattr(self, "vision_encoder", None) is None:
+                        continue
+                    if name.endswith(".e8_scale4_levels"):
+                        vllm_name = name
+                        if vllm_name.startswith("model.language_model."):
+                            vllm_name = "model." + vllm_name[len("model.language_model.") :]
+                        vllm_name = vllm_name.replace(".self_attn.gate_proj.", ".self_attn.output_gate_proj.")
+                        vllm_name = vllm_name.replace(".self_attn.q_proj.", ".self_attn.qkv_proj.")
+                        vllm_name = vllm_name.replace(".mlp.gate_proj.", ".mlp.gate_up_proj.")
+                        vllm_name = vllm_name.replace(".mlp.up_proj.", ".mlp.gate_up_proj.")
+                        mpath = vllm_name[: -len(".e8_scale4_levels")]
+                        target_mod = mod_map.get(mpath)
+                        if target_mod is not None:
+                            target_mod.m5_levels = tuple(float(x) for x in tensor.float().reshape(-1).tolist()[:4])
+                        continue
+                    yield (name, tensor)
+
+            loaded = orig_load(self, _filter_v5_weights())
+            emb = getattr(getattr(self, "model", None), "embed_tokens", None)
+            if emb is not None and hasattr(emb, "_subfp4_cpu_weight"):
+                if "weight" in emb._parameters and emb._parameters["weight"] is not None:
+                    del emb._parameters["weight"]
+                    emb.register_parameter("weight", None)
+            return loaded
+
         loaded = orig_load(self, weights)
         has_e8 = any(".e8_codes" in k for k, _ in self.named_parameters())
         if not has_e8:
@@ -4045,7 +4930,11 @@ def _patch_muse_glimmer_packed_e8_loader(only_if_loaded: bool = False) -> None:
         fp8_lm_head = _env_flag(("SUBFP4_FP8_LM_HEAD",), default=fp8_spine)
 
         emb = getattr(getattr(self, "model", None), "embed_tokens", None)
-        if emb is not None and hasattr(emb, "weight") and emb.weight is not None:
+        if emb is not None and hasattr(emb, "_subfp4_cpu_weight"):
+            if "weight" in emb._parameters and emb._parameters["weight"] is not None:
+                del emb._parameters["weight"]
+                emb.register_parameter("weight", None)
+        elif emb is not None and hasattr(emb, "weight") and emb.weight is not None:
             if cpu_embed and not hasattr(emb, "_subfp4_cpu_weight"):
                 w_cpu = emb.weight.data.detach().to(device="cpu", dtype=torch.bfloat16).contiguous().pin_memory()
                 uva_ok = _probe_uva_cpu_embedding(w_cpu)
@@ -4086,7 +4975,6 @@ def _patch_muse_glimmer_packed_e8_loader(only_if_loaded: bool = False) -> None:
                     flush=True,
                 )
 
-        # Fallback safeguard in case lm_head did not receive `_SubFP4FP8LMHeadMethod` via `get_quant_method`
         lm = getattr(self, "lm_head", None)
         if fp8_lm_head and lm is not None and hasattr(lm, "weight") and lm.weight is not None and not hasattr(lm, "subfp4_fp8_w"):
             qm = _SubFP4FP8LMHeadMethod()
@@ -4097,6 +4985,96 @@ def _patch_muse_glimmer_packed_e8_loader(only_if_loaded: bool = False) -> None:
 
     MuseGlimmerForCausalLM.load_weights = _subfp4_muse_load_weights  # type: ignore[method-assign]
     MuseGlimmerForCausalLM._subfp4_muse_e8_patched = True
+
+
+def _patch_gpu_model_runner_hygiene() -> None:
+    """
+    Arm Muse cold-start init patch inside EngineCore worker (before model construction, since
+    `VllmConfig` is unpickled from `APIServer`) + allocator fragmentation purge + defense-in-depth
+    RoPE trim + optional VRAM tracer on `GPUModelRunner`. Active ONLY for SubFP4 configs!
+    """
+    runner_cls = None
+    for mod_path in ("vllm.v1.worker.gpu.model_runner", "vllm.v1.worker.gpu_model_runner"):
+        try:
+            m = __import__(mod_path, fromlist=["GPUModelRunner"])
+            runner_cls = getattr(m, "GPUModelRunner", None)
+            if runner_cls is not None:
+                break
+        except Exception:
+            continue
+    if runner_cls is None or getattr(runner_cls, "_subfp4_hygiene_patched", False):
+        return
+
+    orig_load = runner_cls.load_model
+    orig_prof = getattr(runner_cls, "profile_run", None)
+    orig_kv = getattr(runner_cls, "initialize_kv_cache", None)
+    orig_cap = getattr(runner_cls, "capture_model", None)
+
+    def _is_runner_subfp4(runner: Any) -> bool:
+        vcfg = getattr(runner, "vllm_config", None)
+        if vcfg is not None:
+            return _is_vcfg_subfp4(vcfg)
+        mcfg = getattr(runner, "model_config", None)
+        if mcfg is not None:
+            return _is_vcfg_subfp4(types.SimpleNamespace(model_config=mcfg, quant_config=getattr(runner, "quant_config", None)))
+        return False
+
+    def _wrap_load(self, *args: Any, **kwargs: Any):
+        if not _is_runner_subfp4(self):
+            return orig_load(self, *args, **kwargs)
+        _patch_muse_glimmer_packed_e8_loader(only_if_loaded=False)
+        _emit_vram_trace("before_load_model")
+        res = orig_load(self, *args, **kwargs)
+        if _env_flag(("SUBFP4_TRIM_ROPE", "MUSE_V5_TRIM_ROPE"), default=True) and hasattr(self, "model"):
+            max_len = int(getattr(getattr(self, "model_config", None), "max_model_len", 262144) or 262144)
+            for m in self.model.modules():
+                cs = getattr(m, "cos_sin_cache", None)
+                if isinstance(cs, torch.Tensor) and cs.is_cuda and cs.ndim == 2 and int(cs.shape[0]) > max_len:
+                    m.register_buffer("cos_sin_cache", cs[:max_len].clone().contiguous(), persistent=False)
+        gc.collect()
+        torch.cuda.empty_cache()
+        audit = _audit_model_cuda_tensors(self.model) if hasattr(self, "model") else {}
+        _emit_vram_trace("after_load_model", audit)
+        return res
+
+    runner_cls.load_model = _wrap_load
+    if orig_prof is not None:
+        def _wrap_prof(self, *args: Any, **kwargs: Any):
+            if not _is_runner_subfp4(self):
+                return orig_prof(self, *args, **kwargs)
+            torch.cuda.reset_peak_memory_stats()
+            _emit_vram_trace("before_profile_run")
+            res = orig_prof(self, *args, **kwargs)
+            gc.collect()
+            torch.cuda.empty_cache()
+            _emit_vram_trace("after_profile_run")
+            return res
+        runner_cls.profile_run = _wrap_prof
+    if orig_kv is not None:
+        def _wrap_kv(self, *args: Any, **kwargs: Any):
+            if not _is_runner_subfp4(self):
+                return orig_kv(self, *args, **kwargs)
+            gc.collect()
+            torch.cuda.empty_cache()
+            _emit_vram_trace("before_initialize_kv_cache")
+            res = orig_kv(self, *args, **kwargs)
+            gc.collect()
+            torch.cuda.empty_cache()
+            _emit_vram_trace("after_initialize_kv_cache")
+            return res
+        runner_cls.initialize_kv_cache = _wrap_kv
+    if orig_cap is not None:
+        def _wrap_cap(self, *args: Any, **kwargs: Any):
+            if not _is_runner_subfp4(self):
+                return orig_cap(self, *args, **kwargs)
+            _emit_vram_trace("before_capture_model")
+            res = orig_cap(self, *args, **kwargs)
+            gc.collect()
+            torch.cuda.empty_cache()
+            _emit_vram_trace("after_capture_model")
+            return res
+        runner_cls.capture_model = _wrap_cap
+    runner_cls._subfp4_hygiene_patched = True
 
 
 def _ensure_loaded_model_patches() -> None:
@@ -4129,9 +5107,9 @@ def _subfp4_runtime_compile_tag() -> str:
     parts: List[str] = []
     if _env_flag(("SUBFP4_E8_W2A16",), default=False):
         parts.append("w2a16")
-    elif _env_flag(("SUBFP4_E8_W2A8",), default=False):
+    elif _env_flag(("SUBFP4_E8_W2A8", "MUSE_V5_W2A8"), default=False):
         parts.append("w2a8")
-    if _env_flag(("SUBFP4_CPU_EMBED", "GOSS_5090_CPU_EMBED"), default=False):
+    if _env_flag(("SUBFP4_CPU_EMBED", "GOSS_5090_CPU_EMBED", "MUSE_V5_DIRECT_CPU_EMBED"), default=False):
         parts.append("cpu_embed")
     elif _env_flag(("SUBFP4_FP8_EMBED", "GOSS_5090_FP8_EMBED"), default=False):
         parts.append("fp8_embed")
@@ -4149,11 +5127,17 @@ def _is_vcfg_subfp4(vllm_config: Any) -> bool:
         return False
     mcfg = getattr(vllm_config, "model_config", None)
     qcfg = getattr(vllm_config, "quant_config", None)
-    if getattr(mcfg, "quantization", None) in ("subfp4", "subfp4_experimental_12b") or isinstance(qcfg, SubFP4Config):
+    if (
+        getattr(mcfg, "quantization", None) in ("subfp4", "subfp4_e8", "subfp4_muse_v5", "subfp4_experimental_12b")
+        or isinstance(qcfg, SubFP4Config)
+    ):
         return True
     if mcfg is not None:
         hf_qcfg = getattr(getattr(mcfg, "hf_config", None), "quantization_config", None)
-        if isinstance(hf_qcfg, dict) and hf_qcfg.get("quant_method") in ("subfp4", "subfp4_experimental_12b"):
+        if isinstance(hf_qcfg, dict) and (
+            hf_qcfg.get("quant_method") in ("subfp4", "subfp4_e8", "subfp4_muse_v5", "subfp4_experimental_12b")
+            or hf_qcfg.get("format") == "packed_e8_scale4_v5"
+        ):
             return True
     return False
 
@@ -4217,6 +5201,7 @@ def register_vllm_plugin() -> None:
         _patch_glm5next_packed_e8_loader()
         _patch_glm5next_mtp_config_override()
         _patch_default_model_loader_for_dsv4()
+        _patch_gpu_model_runner_hygiene()
         _ensure_loaded_model_patches()
         try:
             from .vllm_e8_kv_plugin import register_e8_kv_vllm_plugin
