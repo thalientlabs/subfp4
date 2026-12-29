@@ -8,10 +8,10 @@ SubFP4 is an Apache-2.0 vLLM plugin and PyTorch CUDA kernel library for NVIDIA B
 
 | Metric | Results |
 |---|---|
-| **Weights and peak VRAM** | **2.0625–2.125 bits/weight** including scales: **2.12×–2.18× smaller** than 4-bit NVFP4 (`4.50 bpw`) and **7.53×–7.76× smaller** than BF16.<br>Live `v0.6.0` serving of Muse 30B v5 at 250K reduced total peak VRAM **5.7× (82.5%)** vs dense BF16 (`10.13 GiB` vs `57.82 GiB`). |
-| **Decode on GDDR7** (`sm_120a`) | **Live `v0.6.0`** · **3.20× faster** vLLM decode at 250K vs dense BF16 (`77.75` vs `24.32 tok/s`).<br>**Standalone `v0.5.0`** · Up to **2.00× faster** 30B decode vs measured `cuBLASLt NVFP4` at `B=1`, `1.63×` at `B=8`, and `1.26×` at `B=32`.<br>**Dense kernels `v0.4.0`** · **1.47×–2.31× faster** than measured `cuBLASLt NVFP4` on `28672×8192` GEMV/GEMM at `B=1..32`.<br>These gains apply to memory-bandwidth-bound decode; `cuBLASLt NVFP4` leads on compute-bound `pp2048` prefill. |
+| **Weights and peak VRAM** | **2.0625–2.125 bits/weight** including scales: **2.12×–2.18× smaller** than 4-bit NVFP4 (`4.50 bpw`) and **7.53×–7.76× smaller** than BF16.<br>Live vLLM serving of Muse 30B SubFP4 at 250K reduced total peak VRAM **5.7× (82.5%)** vs dense BF16 (`10.13 GiB` vs `57.82 GiB`). |
+| **Decode on GDDR7** (`sm_120a`) | **Live vLLM serving** · **3.20× faster** decode at 250K vs dense BF16 (`77.75` vs `24.32 tok/s`).<br>**Standalone RTX 5090 benchmark** · Up to **2.00× faster** 30B decode vs measured `cuBLASLt NVFP4` at `B=1`, `1.63×` at `B=8`, and `1.26×` at `B=32`.<br>**Dense GEMV/GEMM kernel benchmark** · **1.47×–2.31× faster** than measured `cuBLASLt NVFP4` on `28672×8192` GEMV/GEMM at `B=1..32`.<br>These gains apply to memory-bandwidth-bound decode; `cuBLASLt NVFP4` leads on compute-bound `pp2048` prefill. |
 | **KV cache (`E8-KV`)** | **4.3×–5.1× smaller** total Muse KV cache at 262K (`0.835 GB` with `e8_k4v2` or `0.699 GB` with `e8_k2v2_qjl` vs `3.57 GB` BF16). Global layers alone shrink `4.8×–6.1×`.<br>Isolated `sm_120a` FlashDecoding with `e8_k4v2` ran **3.36×–4.40× faster** than PyTorch BF16 SDPA. |
-| **Energy and power** | **Live `v0.6.0`** · **70.7% lower** decode energy at 250K vs dense BF16 (`4,754` vs `16,239 mJ/tok`).<br>**Standalone `v0.5.0`** · **1.68× lower** decode energy at `B=1` vs `cuBLASLt NVFP4` (`3,718` vs `6,250 mJ/tok`).<br>**B300 MoE `v0.4.0`** · Up to **348 W lower** board draw vs fused BF16 at `B=128`. |
+| **Energy and power** | **Live vLLM serving** · **70.7% lower** decode energy at 250K vs dense BF16 (`4,754` vs `16,239 mJ/tok`).<br>**Standalone RTX 5090 benchmark** · **1.68× lower** decode energy at `B=1` vs `cuBLASLt NVFP4` (`3,718` vs `6,250 mJ/tok`).<br>**NVIDIA B300 MoE kernel benchmark** · Up to **348 W lower** board draw vs fused BF16 at `B=128`. |
 | **Hardware and verification** | NVIDIA Blackwell (`sm_120a`, `sm_103a`). `196/196` production `sm_120a` CUDA kernels compiled with zero register spills (`nvcc 13.2`), `22` CPU Z3/NumPy checks, `18` Linux `pytest` tests. [Apache-2.0](LICENSE). |
 
 ## How it works
@@ -32,7 +32,7 @@ pip install --no-deps "subfp4==0.6.0"
 subfp4 verify --deep ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4
 ```
 
-### Serve Muse v5
+### Serve Muse 30B SubFP4
 
 This text-only configuration serves one request at a time on one RTX PRO 6000:
 
@@ -54,7 +54,7 @@ For a smaller cache (`9.997 GiB` active peak at 250K), change `--kv-cache-dtype`
 
 ## Reference checkpoint
 
-**[ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4](https://huggingface.co/ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4)** (v5)
+**[ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4](https://huggingface.co/ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4)**
 
 Measured in text-only mode on one RTX PRO 6000 (`vLLM 0.36.0`, installed `subfp4==0.6.0` wheel) after a 249,669-token prompt:
 
@@ -66,11 +66,11 @@ Measured in text-only mode on one RTX PRO 6000 (`vLLM 0.36.0`, installed `subfp4
 
 Time to first token was `116.7 s` with `e8_k4v2` (`9.91 GiB` cold peak) and `133.6 s` with `e8_k2v2_qjl` (`9.78 GiB` cold peak). Both passed 7/7 API checks, 12/12 native OpenAI tool calls, and 3/3 retrieval checks through 250K.
 
-On Clean-6 (796 tasks, evaluated by dequantizing the deployed weights and output head to BF16 separately from live serving), Muse v5 averaged 86.42% vs 89.26% for dense BF16 (`HumanEval+` 91.46% vs 92.07%; largest gap on `MMLU-Pro`, 75.0% vs 83.0%). See the [Muse model card](https://huggingface.co/ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4) and [technical report](https://thalientlabs.ai/research/subfp4) for full architecture details, per-layer formats, and competitor tables.
+Across 6 standard benchmarks (HumanEval+, GSM8K, MATH-500, MMLU-Pro, IFEval, and prompt-JSON tool calling; 796 tasks evaluated by dequantizing the deployed weights and output head to BF16 separately from live serving), Muse 30B SubFP4 averaged 86.42% vs 89.26% for dense BF16 (`HumanEval+` 91.46% vs 92.07%; largest gap on `MMLU-Pro`, 75.0% vs 83.0%). See the [Muse model card](https://huggingface.co/ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4) and [technical report](https://thalientlabs.ai/research/subfp4) for full architecture details, per-layer formats, and competitor tables.
 
-## Decode vs prefill (historical RTX 5090 NVFP4 comparison)
+## Decode vs prefill (standalone RTX 5090 NVFP4 comparison)
 
-An earlier `subfp4 0.5.0` standalone benchmark compared 52-layer Muse v3 against measured `cuBLASLt NVFP4` on one RTX 5090 (`KV=512`, CUDA Graphs, matching FP8 output heads):
+A standalone CUDA-graph benchmark compared a 52-layer SubFP4 30B model against measured `cuBLASLt NVFP4` on one RTX 5090 (`KV=512`, matching FP8 output heads):
 
 | Workload | SubFP4 (tok/s) | NVFP4 (tok/s) | Faster engine |
 |---|---:|---:|---|
@@ -79,7 +79,7 @@ An earlier `subfp4 0.5.0` standalone benchmark compared 52-layer Muse v3 against
 | Decode, batch 32 | 2,303.8 | 1,826.6 | SubFP4 by 1.26× |
 | Prefill, 2,048 tokens | 8,207 | 16,950 | NVFP4 by 2.07× |
 
-The `v0.4.0` dense (`28672×8192`) and B300 MoE numbers in the summary table measure individual kernels or layers; see the [technical report](https://thalientlabs.ai/research/subfp4) for complete curves.
+The dense (`28672×8192`) and NVIDIA B300 MoE kernel numbers in the summary table measure individual kernels or layers separately from live vLLM serving; see the [technical report](https://thalientlabs.ai/research/subfp4) for complete curves.
 
 ## When to use SubFP4
 
@@ -91,13 +91,13 @@ The `v0.4.0` dense (`28672×8192`) and B300 MoE numbers in the summary table mea
 
 - **Non-Blackwell GPUs.** Requires Blackwell `sm_120a` or `sm_103a`. B200 (`sm_100a`) dispatch is experimental and unqualified; Hopper, Ada, and Ampere are unsupported.
 - **Compute-bound prefill.** Native `cuBLASLt NVFP4` is 2.07× faster on dense `pp2048` prefill (`16,950` vs `8,207 tok/s` on RTX 5090).
-- **B300 workloads that already fit in 4-bit.** On NVIDIA B300 (`8.0 TB/s` HBM3e), register unpacking hits an ALU ceiling near `2.0 TB/s` (`v0.4.0` MoE tests), trailing an analytical 75%-BW `tcgen05` NVFP4 roofline when 4-bit fits.
+- **B300 workloads that already fit in 4-bit.** On NVIDIA B300 (`8.0 TB/s` HBM3e), register unpacking hits an ALU ceiling near `2.0 TB/s` in MoE kernel benchmarks, trailing an analytical 75%-BW `tcgen05` NVFP4 roofline when 4-bit fits.
 - **16 GB+ GPUs where 2.5 bpw GGUFs fit with FP16 KV.** At 250K on RTX PRO 6000, higher-bitrate 2.5 bpw GGUFs with `FP16 KV` (`~13.0 GiB` peak) decoded faster (`88–91 tok/s`, though prefill was slower at `~185 s`) and scored higher on multi-file DeepSWE tasks.
 
 ### Tested limits
 
-- **Physical 12 GB and 16 GB cards remain untested.** Muse v5 peak memory (`10.13 GiB` / `9.997 GiB`) was measured on a 96 GB RTX PRO 6000.
-- **Text-only serving.** Only `--language-model-only` was verified; vision inference and `DFlash-2` on Muse v5 remain untested.
+- **Physical 12 GB and 16 GB cards remain untested.** Muse 30B SubFP4 peak memory (`10.13 GiB` / `9.997 GiB`) was measured on a 96 GB RTX PRO 6000.
+- **Text-only serving.** Only `--language-model-only` was verified; multimodal vision inference remains untested.
 - **vLLM version pin.** Serving was verified with `vLLM 0.36.0`; newer upstream builds may change `sm_120a` KV cache defaults.
 
 ## Python API
@@ -123,7 +123,7 @@ y = subfp4.e8_gemm_w2a8(
 
 ## Verification
 
-All 196 production `sm_120a` CUDA kernels (`168` core + `28` Muse v5) compiled with zero register spills and 0 B stack allocation under `nvcc 13.2`. Run the 22 CPU Z3/NumPy invariant checks and 18 Linux `pytest` tests from the repository root:
+All 196 production `sm_120a` CUDA kernels compiled with zero register spills and 0 B stack allocation under `nvcc 13.2`. Run the 22 CPU Z3/NumPy invariant checks and 18 Linux `pytest` tests from the repository root:
 
 ```bash
 pip install -e ".[proofs,dev]"
