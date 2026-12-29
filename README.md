@@ -111,15 +111,15 @@ JIT compilation requires `nvcc`, a compatible C++ compiler (`g++ 13.3` tested), 
 
 ### Serving throughput
 
-Head-to-head and standalone DeepSeek runs are reported separately (recorded on `vLLM 0.36.0` with the `v0.5.5` pre-release candidate sharing the same `W2A8`/`E8-DSpark` kernels; Muse v5 rows reflect the installed `subfp4==0.6.0` wheel). See the [Muse model card](https://huggingface.co/ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4) and [DeepSeek model card](https://huggingface.co/ThalientLabs/DeepSeek-V4.1-Flash-SubFP4) for full tables.
+Head-to-head and standalone DeepSeek runs are reported separately (recorded on `vLLM 0.36.0` with the prior pre-0.6.0 release candidate sharing the same `W2A8`/`E8-DSpark` kernels; Muse v5 rows reflect the installed `subfp4==0.6.0` wheel). See the [Muse model card](https://huggingface.co/ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4) and [DeepSeek model card](https://huggingface.co/ThalientLabs/DeepSeek-V4.1-Flash-SubFP4) for full tables.
 
 | Model and run | Hardware | Single request | Four requests (total / per req) | Functional and retrieval checks |
 |---|---|---:|---:|---|
 | Muse v5, `e8_k4v2` (`subfp4 0.6.0` wheel) | 1× RTX PRO 6000 | 77.75 tok/s after 249,669-tok prompt (116.7 s TTFT) | — | 7/7 API; 12/12 tools; 3/3 retrieval through 250K; 1.08× 262K KV |
 | Muse v5, `e8_k2v2_qjl` (`subfp4 0.6.0` wheel) | 1× RTX PRO 6000 | 66.87 tok/s after 249,669-tok prompt (133.6 s TTFT) | — | 7/7 API; 12/12 tools; 3/3 retrieval through 250K; 1.14× 262K KV |
-| DeepSeek W2A8 (head-to-head, `v0.5.5` run)* | 2× RTX PRO 6000 | 75.25 prose / 76.20 coding tok/s | 249.56 (62.4) prose / 242.70 (60.7) coding | 7/7 greedy API baseline; 4.99× 262K KV |
-| DeepSeek W2A8 + DSpark (head-to-head, `v0.5.5` run)* | 2× RTX PRO 6000 | 138.57 prose / 199.86 coding (2.62×) | 310.80 (77.7) prose / 312.49 (78.1) coding | 5/5 TB 2.1 in 158.7 s vs 465.6 s (2.93×); 3/3 retrieval through 250K; 11/12 tools |
-| DeepSeek W2A8 + DSpark (standalone repro, `v0.5.5` run) | 2× RTX PRO 6000 | 140.75 prose / 205.09 coding (AL=4.339) | 324.63 (81.2) prose / 368.60 (92.2) coding | 7/7 API; 12/12 tools; 2/2 retrieval (32K/250K); 4.67× 262K KV |
+| DeepSeek W2A8 (head-to-head, pre-0.6.0 run)* | 2× RTX PRO 6000 | 75.25 prose / 76.20 coding tok/s | 249.56 (62.4) prose / 242.70 (60.7) coding | 7/7 greedy API baseline; 4.99× 262K KV |
+| DeepSeek W2A8 + DSpark (head-to-head, pre-0.6.0 run)* | 2× RTX PRO 6000 | 138.57 prose / 199.86 coding (2.62×) | 310.80 (77.7) prose / 312.49 (78.1) coding | 5/5 TB 2.1 in 158.7 s vs 465.6 s (2.93×); 3/3 retrieval through 250K; 11/12 tools |
+| DeepSeek W2A8 + DSpark (standalone repro, pre-0.6.0 run) | 2× RTX PRO 6000 | 140.75 prose / 205.09 coding (AL=4.339) | 324.63 (81.2) prose / 368.60 (92.2) coding | 7/7 API; 12/12 tools; 2/2 retrieval (32K/250K); 4.67× 262K KV |
 | DeepSeek 552B Het MoE + E8-DSpark (preview) | 1× RTX PRO 6000 | 132.5 coding (AL=4.08; 54.4 non-MTP coding) | 323.7 (80.9) coding (180.5 non-MTP coding; 1,094 mJ/tok) | 7/7 API; 12/12 tools; 3/3 retrieval through 250K; 7/10 TB 2.1 |
 
 *An earlier non-speculative `v2` (`W2A16/W2A4`) diagnostic run scored 13/19 on Terminal-Bench 2.1; the 465.6 s to 158.7 s (2.93×) comparison measures a matched 5-task subset against that earlier non-MTP baseline.
