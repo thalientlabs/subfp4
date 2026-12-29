@@ -2,9 +2,14 @@
 
 All notable changes to `subfp4` are documented in this file.
 
-## [0.6.0] — 2026-12-27
+## [0.6.0] — 2026-12-29
 
 ### Added
+- **Native `Muse v5` (`packed_e8_scale4_v5`) runtime and zero-spill `sm_120a` kernels (`subfp4_e8_scale4_sm120.cu`, `subfp4_q8_nvfp4_sm120.cu`, `ops_muse_v5.py`, `vllm_plugin.py`, `checkpoint.py`, `cli.py`):**
+  - 28 `sm_120a` kernels compiled with 0 register spills, 0 spill loads/stores, and 0 B stack frame: 17 kernels for 4-level 2.125 bpw (`scale4_levels = [0.8125, 0.9375, 1.125, 1.25]`) `W2A16` and `W2A8` (`mxf8f6f4.m16n8k32`) GEMV/GEMM, plus 11 kernels for `Q8_0` (`GS=32`) K/V projections and prepacked `NVFP4 (GS=16) + r64` `ARCHead` CUDA `lm_head` (783.99 MB, -561.25 MB vs FP8).
+  - Direct pinned-CPU `embed_tokens` loader (`_SubFP4DirectCPUEmbeddingMethod`, `SUBFP4_CPU_EMBED=1`, enabled by default for `packed_e8_scale4_v5`) streaming embeddings straight from safetensors CPU mmap into pinned host RAM, eliminating the 2.69 GB GPU cold-start load spike with zero-sync UVA PCIe gather.
+  - Init-time `rotary_emb.cos_sin_cache` clamping (`1,048,576 -> max_model_len`, saving 201.33 MB GPU peak and idle memory) and EngineCore periodic allocator hygiene scoped to SubFP4 models.
+  - Mutually exclusive quantization registration (`subfp4`, `subfp4_e8`, `subfp4_muse_v5`, `subfp4_experimental_12b`), unified `--quantization subfp4_e8` auto-detection for both `packed_e8_scale4_v5` and `packed_e8_v1`, and zero-mmap header-only safetensors inspection in `verify_e8_checkpoint`.
 - **2-bit `E8-KV` paged KV cache and Split-K GQA FlashDecoding (`subfp4_e8_kv_sm120.cu`, `ops_e8_kv.py`, `vllm_e8_kv_plugin.py`, `--e8-kv {e8_k4v2,e8_k2v2_qjl}`):**
   - 11 `sm_120a` kernels compiled with 0 register spills, 0 spill loads/stores, and 0 B stack frame.
   - Supports `e8_k4v2` (106 B/head/tok, 3.3125 bpw, 1,696 B/page) and `e8_k2v2_qjl` (84 B/head/tok, 2.625 bpw, 1,344 B/page), with 512-slot non-aliasing running-mean tracking (`MU_SLOTS=512`), recycled-block sink/recent tag invalidation, and automatic setup of `VLLM_KV_CACHE_LAYOUT=HND`, `--block-size 128`, `--attention-backend TRITON_ATTN`, and `--kv-cache-dtype-skip-layers sliding_window`.
@@ -12,22 +17,23 @@ All notable changes to `subfp4` are documented in this file.
   - 46 `sm_120a` kernels compiled with 0 spills and 0 B stack, using a 16.0 KiB 4,096-entry 12-bit SMEM lookup table (`shell4_plus_int6`), coalesced `3 × uint32` planar layout (12 B/lane), zero-host-sync 4-bucket MoE dispatch with `W2A8` Stream-K, hybrid dense (`packed_e8_12b_v1` / `packed_e8_het12_16_v1`) auto-detection in `subfp4 serve`, and multi-threaded `os.pread` LRU Engram streaming (`NVMePreadLRUEngramTable`).
 - **`0.500 bpw` `S16_ue` scale deduplication, lazy dense scratch, and right-sized MoE/DSpark scratch (`ops_e8.py`, `vllm_plugin.py`):**
   - Deduplicated `sm_120a` GS=16 scale layout from 1.000 bpw `(..., 32, 2)` to 0.500 bpw `(..., 16, 2)` (0.0 dequant max error across all 7 Muse shapes and MoE GS=16; 0.0 CUDA-graph diff).
-  - Mode-specific lazy dense scratch and right-sized MoE/DSpark scratch reduced loaded GPU memory by 1.92 GiB on Muse v4-GS16 (to 8.91 GiB) and 1.12 GiB on E8-DSpark.
-- **Expanded CPU verification suite (22 invariant checks and 11 Linux smoke tests):**
-  - Added `E8KV_T1..T3` (wire pack/unpack bijection, zero-OOB paged Split-K indexing and tag safety, `H_128` involution and softmax shift invariance) and `E8_HET_T1..T3` (12-bit planar/byte bijection, 4-bucket zero-OOB sizing, 4,096/4,096 `E8 ∩ E2M1^8` exactness and `mxf8f6f4` unpack), giving 22/22 Z3+NumPy checks passing (22/22 injected bugs caught), plus `test_v060_e8_kv_het12b_cli_and_s16_dedup` in `tests/test_cpu_smoke.py`.
+  - Mode-specific lazy dense scratch and right-sized MoE/DSpark scratch reduced loaded GPU memory by 1.92 GiB on Muse v4-GS16 and 1.12 GiB on E8-DSpark.
+- **Expanded CPU verification suite (22 invariant checks and 18 Linux `pytest` tests):**
+  - Added `E8KV_T1..T3` (wire pack/unpack bijection, zero-OOB paged Split-K indexing and tag safety, `H_128` involution and softmax shift invariance) and `E8_HET_T1..T3` (12-bit planar/byte bijection, 4-bucket zero-OOB sizing, 4,096/4,096 `E8 ∩ E2M1^8` exactness and `mxf8f6f4` unpack), giving 22/22 Z3+NumPy checks passing (22/22 injected bugs caught).
+  - Added 7 Muse v5 contract tests (`tests/test_muse_v5_contract.py`) covering 4-level bit-packing, `Q8_0 GS=32`, exact `NVFP4+r64` byte accounting, plugin override mutual exclusion, and checkpoint/CLI verification, running full `pytest tests/ -v` in CI.
 
 ### Verified (v0.6.0 Blackwell wheel testing)
-- **Compiler and CPU checks (`nvcc 13.2.86`):** All 168 core `sm_120a` CUDA kernels (11 E8-KV, 46 heterogeneous 12b/16b, 20 W2A8, 29 Dense, 25 MoE, 19 Stream-K, 18 E2E ops) compiled with 0 register spills and 0 B stack; 22/22 CPU invariant checks passed; GitHub Actions CI green on Python 3.11 and 3.12.
-- **Muse-Glimmer-1.5-30B-SubFP4 (`v4-GS16` + `E8-KV`, vLLM 0.36.0, `subfp4` 0.6.0 wheel, 1× RTX PRO 6000 96 GB, text-only):**
-  - Tested with a configured vLLM memory budget of 11.45 GiB (`--gpu-memory-utilization 0.1198`) from a 0.0 MiB baseline and a 262,144-token configured context limit (not yet tested on a physical 12 GB GPU).
-  - Loaded GPU weights: 8.91 GiB (~9.57 GB; stored GPU text tensors 9.23 GB). Proposed `gguf_memory.py` patch estimates (not yet submitted to OpenEvals): 11.54 GB (`e8_k4v2`) and 11.39 GB (`e8_k2v2_qjl`).
-  - `--e8-kv e8_k4v2`: 10.92 GiB idle / 11.79 GiB peak (12.66 GB decimal) at 250K, 2.21 GiB KV (265,863 tokens, 1.01× 262K), 49.57 tok/s after a 249,649-token prompt, 7/7 API, 12/12 native OpenAI tools, 3/3 retrieval tests through 250K (31.5K, 130.8K, 249.8K tokens).
-  - `--e8-kv e8_k2v2_qjl`: 10.93 GiB idle / 11.80 GiB peak (12.67 GB decimal) at 250K, 2.21 GiB KV (335,514 tokens, 1.28× 262K), 45.03 tok/s after a 249,649-token prompt, 7/7 API, 12/12 native tools, 3/3 retrieval tests through 250K.
-  - Quality: WT2 PPL 7.659 / KL 0.2266 vs dense BF16 (-22.8% vs v3), Core-5 mean 86.89% (+1.86 pp vs v3 85.03%, 0% loops), prompt-JSON Tool-Call 22/32 (vs v3 32/32, Macro-6 83.87% vs v3 87.52%). Local Docker OpenEvals (100-turn cap, concurrency 4; not an official uncapped leaderboard score): 50-task slice 46.00 ± 6.77 SE (TB 2.1 15/25, DeepSWE 8/25 / 71.5% mean F2P, 3,225 calls); 10-task paired diagnostic 6/10 (2/5 DeepSWE + 4/5 TB 2.1) vs v3 5/10 and Meta BF16 6/10 (3/5 + 3/5).
+- **Compiler and CPU checks (`nvcc 13.2.86`):** All 196 production `sm_120a` CUDA kernels (168 core: 11 E8-KV, 46 heterogeneous 12b/16b, 20 W2A8, 29 Dense, 25 MoE, 19 Stream-K, 18 E2E ops; plus 28 Muse v5: 17 `e8_scale4` and 11 `q8_nvfp4`) compiled with 0 register spills and 0 B stack; 22/22 CPU invariant checks passed; 18/18 Linux `pytest` tests passing in GitHub Actions CI on Python 3.11 and 3.12.
+- **Muse-Glimmer-1.5-30B-SubFP4 (`v5` `packed_e8_scale4_v5` + `E8-KV`, vLLM 0.36.0, installed `subfp4` 0.6.0 wheel, 1× RTX PRO 6000 96 GB, text-only):**
+  - Tested via stock `vllm serve --quantization subfp4_e8` from a 0.0 MiB GPU baseline at a 262,144-token configured context limit (physical 12 GB GPUs have not been tested).
+  - Loaded GPU weights: 7.3 GiB (7.63 GB / 7.10 GiB stored GPU text safetensors; 14.16 GB across 4 shards / 14.19 GB uploaded repo; 2.69 GB `embed_tokens` streamed directly to pinned CPU RAM with 0 MB GPU spike; init RoPE cache clamp -201.33 MB). Estimates using Thalient Labs' proposed `gguf_memory.py` extension (decimal GB): 9.96 GB GPU / 12.65 GB unified (`e8_k4v2`, 0.835 GB KV) and 9.83 GB GPU / 12.52 GB unified (`e8_k2v2_qjl`, 0.699 GB KV).
+  - `e8_k4v2` (`--kv-cache-memory-bytes 1000000000`): 9.29 GiB idle / 9.91 GiB cold-start peak (10.64 GB decimal) / 10.13 GiB active 250K peak (10.88 GB decimal), 282,800 KV tokens (1.08× 262K), 77.75 tok/s after a 249,669-token prompt (4,753.6 mJ/tok), 7/7 API, 12/12 native OpenAI tools, 3/3 retrieval tests through 250K (31.7K, 127.7K, 249.7K tokens).
+  - `e8_k2v2_qjl` (`--kv-cache-memory-bytes 840000000`): 9.15 GiB idle / 9.78 GiB cold-start peak (10.50 GB decimal) / 9.997 GiB active 250K peak (10.74 GB decimal), 299,764 KV tokens (1.14× 262K), 66.87 tok/s after a 249,669-token prompt (5,043.8 mJ/tok), 7/7 API, 12/12 native OpenAI tools, 3/3 retrieval tests through 250K.
+  - Clean-6 quality (796 tasks, deployed quantized weights and `NVFP4+r64` head evaluated via BF16 dequantization, greedy, `reasoning_effort="low"`, 0/796 loops): Official Mean-6 86.42% ± 1.47%, Core-5 86.83%, pooled 685/796 (86.06%) — HumanEval+ 91.46% (150/164), GSM8K 98.0% (147/150), MATH-500 87.0% (87/100), MMLU-Pro 75.0% (150/200), IFEval 82.67% (124/150), Tool-Call 84.38% (27/32); WT2 PPL 7.8239 / KL 0.2439 vs dense BF16.
 - **Single-GPU 552B DeepSeek-V4.1 preview (1× RTX PRO 6000 96 GB, separate upcoming checkpoint):**
   - 3-domain Macro NLL 0.6402 (`W2A16`) and 0.6416 (`W2A8`), lower across all three domains than 124.2 GB `UD-IQ1_S` (0.690). Proposed OpenEvals GPU memory estimate: 92.06 GB (non-MTP).
-  - Non-MTP: 84.41 GiB loaded, 9.87× 262K KV, 54.5 c=1 / 181.9 c=4 tok/s. With `E8-DSpark`: 88.96 GiB loaded, 3.02× 262K KV, 132.5 c=1 coding (AL=4.08), 323.7 c=4 coding (1,094 mJ/tok, 45.4% less energy/tok than 2× GPU standalone), 3/3 retrieval tests through 250K (94.91 GiB peak), 12/12 tools, 7/10 live TB 2.1.
-- **Backward compatibility:** Verified on Muse v3 (10.4 GiB budget, 7.63 GiB loaded weights, 1.66× 262K KV), hybrid 12-bit dense (9.4 GiB budget, 6.54 GiB loaded weights, 1.83× 262K KV), and two-GPU `DeepSeek-V4.1-Flash-SubFP4`.
+  - Non-MTP: 84.41 GiB loaded, 9.87× 262K KV, 54.4 c=1 / 180.5 c=4 coding tok/s (54.6 c=1 / 181.9 c=4 prose). With `E8-DSpark`: 88.96 GiB loaded, 3.02× 262K KV, 132.5 c=1 coding (2.44×, AL=4.08), 323.7 c=4 coding (1.79×, 1,094 mJ/tok, 45.4% less energy/tok than 2× GPU standalone), 3/3 retrieval tests through 250K (94.91 GiB peak), 12/12 tools, 7/10 live TB 2.1.
+- **Backward compatibility:** Verified on Muse v3 (10.4 GiB budget, 7.63 GiB loaded weights, 1.66× 262K KV), Muse v4-GS16, hybrid 12-bit dense (9.4 GiB budget, 6.54 GiB loaded weights, 1.83× 262K KV), and two-GPU `DeepSeek-V4.1-Flash-SubFP4`.
 
 ## [0.5.5] — 2026-12-25
 
