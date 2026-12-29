@@ -8,10 +8,10 @@ SubFP4 is an Apache-2.0 vLLM plugin and PyTorch CUDA kernel library for NVIDIA B
 
 | Metric | Results |
 |---|---|
-| **Weights and peak VRAM** | **2.0625–2.125 bits/weight** including scales: **2.12×–2.18× smaller** than 4-bit NVFP4 (`4.50 bpw`) and **7.53×–7.76× smaller** than BF16.<br>Live vLLM serving of Muse 30B SubFP4 at 250K reduced total peak VRAM **5.7× (82.5%)** vs dense BF16 (`10.13 GiB` vs `57.82 GiB`). |
-| **Decode on GDDR7** (`sm_120a`) | **Live vLLM serving** · **3.20× faster** decode at 250K vs dense BF16 (`77.75` vs `24.32 tok/s`).<br>**Standalone RTX 5090 benchmark** · Up to **2.00× faster** 30B decode vs measured `cuBLASLt NVFP4` at `B=1`, `1.63×` at `B=8`, and `1.26×` at `B=32`.<br>**Dense GEMV/GEMM kernel benchmark** · **1.47×–2.31× faster** than measured `cuBLASLt NVFP4` on `28672×8192` GEMV/GEMM at `B=1..32`.<br>These gains apply to memory-bandwidth-bound decode; `cuBLASLt NVFP4` leads on compute-bound `pp2048` prefill. |
+| **Weights and peak VRAM** | **2.0625–2.125 bits/weight** including scales: **2.12×–2.18× smaller** than 4-bit NVFP4 (`4.50 bpw`) and **7.53×–7.76× smaller** than BF16.<br>On a physical consumer **16 GB RTX 5070 Ti** desktop, Muse 30B SubFP4 at 250K context peaked at **9.94 GiB** (`5.68 GiB` free) with `e8_k4v2` and **9.79 GiB** (`5.83 GiB` free) with `e8_k2v2_qjl`. In a controlled same-GPU comparison on RTX PRO 6000, total peak VRAM dropped **5.7× (82.5%)** vs dense BF16 (`10.13 GiB` vs `57.82 GiB`). |
+| **Decode on GDDR7** (`sm_120a`) | **Consumer RTX 5070 Ti (16 GB)** · **63.22 tok/s** short / **57.55 tok/s** at 250K (`e8_k4v2`), and **56.94** / **50.98 tok/s** (`e8_k2v2_qjl`).<br>**Same-GPU RTX PRO 6000** · **3.20× faster** decode at 250K vs dense BF16 (`77.75` vs `24.32 tok/s`).<br>**Standalone RTX 5090 benchmark** · Up to **2.00× faster** 30B decode vs measured `cuBLASLt NVFP4` at `B=1`, `1.63×` at `B=8`, and `1.26×` at `B=32`.<br>**Dense GEMV/GEMM kernel benchmark** · **1.47×–2.31× faster** than measured `cuBLASLt NVFP4` on `28672×8192` GEMV/GEMM at `B=1..32`.<br>These gains apply to memory-bandwidth-bound decode; `cuBLASLt NVFP4` leads on compute-bound `pp2048` prefill. |
 | **KV cache (`E8-KV`)** | **4.3×–5.1× smaller** total Muse KV cache at 262K (`0.835 GB` with `e8_k4v2` or `0.699 GB` with `e8_k2v2_qjl` vs `3.57 GB` BF16). Global layers alone shrink `4.8×–6.1×`.<br>Isolated `sm_120a` FlashDecoding with `e8_k4v2` ran **3.36×–4.40× faster** than PyTorch BF16 SDPA. |
-| **Energy and power** | **Live vLLM serving** · **70.7% lower** decode energy at 250K vs dense BF16 (`4,754` vs `16,239 mJ/tok`).<br>**Standalone RTX 5090 benchmark** · **1.68× lower** decode energy at `B=1` vs `cuBLASLt NVFP4` (`3,718` vs `6,250 mJ/tok`).<br>**NVIDIA B300 MoE kernel benchmark** · Up to **348 W lower** board draw vs fused BF16 at `B=128`. |
+| **Energy and power** | **Consumer RTX 5070 Ti (16 GB)** · **2,241 mJ/tok** short (`141.7 W`) and **3,770 mJ/tok** at 250K (`217.0 W`).<br>**Same-GPU RTX PRO 6000** · **70.7% lower** decode energy at 250K vs dense BF16 (`4,754` vs `16,239 mJ/tok`).<br>**Standalone RTX 5090 benchmark** · **1.68× lower** decode energy at `B=1` vs `cuBLASLt NVFP4` (`3,718` vs `6,250 mJ/tok`).<br>**NVIDIA B300 MoE kernel benchmark** · Up to **348 W lower** board draw vs fused BF16 at `B=128`. |
 | **Hardware and verification** | NVIDIA Blackwell (`sm_120a`, `sm_103a`). `196/196` production `sm_120a` CUDA kernels compiled with zero register spills (`nvcc 13.2`), `22` CPU Z3/NumPy checks, `18` Linux `pytest` tests. [Apache-2.0](LICENSE). |
 
 ## How it works
@@ -50,25 +50,36 @@ vllm serve ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4 \
   --port 8000
 ```
 
-Pass `--gpu-memory-utilization 0.80` on 16 GB desktop cards so vLLM's default `0.92` startup check does not trip over desktop compositor VRAM (`--kv-cache-memory-bytes` still sizes the KV pool directly to `282,800` tokens). For a smaller cache (`9.997 GiB` active peak on RTX PRO 6000, `9.79 GiB` active decode peak on RTX 5070 Ti), change `--kv-cache-dtype` to `e8_k2v2_qjl` and `--kv-cache-memory-bytes` to `840000000`.
+Pass `--gpu-memory-utilization 0.80` on 16 GB desktop cards so vLLM's default `0.92` startup check does not trip over desktop compositor VRAM (`--kv-cache-memory-bytes` still sizes the KV pool directly to `282,800` tokens). For a smaller cache (`9.79 GiB` active 250K decode peak on RTX 5070 Ti, `9.997 GiB` on RTX PRO 6000), change `--kv-cache-dtype` to `e8_k2v2_qjl` and `--kv-cache-memory-bytes` to `840000000`.
 
 ## Reference checkpoint
 
 **[ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4](https://huggingface.co/ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4)**
 
-Measured in text-only mode on one RTX PRO 6000 (`vLLM 0.36.0`, verified `subfp4==0.6.0` wheel; `0.6.1` is a metadata/README-only patch with identical kernels) after a 249,669-token prompt:
+### Consumer 16 GB desktop (`1× RTX 5070 Ti`, Windows 11 + Docker WSL2)
 
-| Configuration | Decode (tok/s) | Active peak | Decode energy (mJ/tok) |
-|---|---:|---:|---:|
-| Dense BF16 | 24.32 | 57.82 GiB | 16,239 |
-| SubFP4 + `e8_k4v2` | 77.75 | 10.13 GiB | 4,754 |
-| SubFP4 + `e8_k2v2_qjl` | 66.87 | 9.997 GiB | 5,044 |
+Verified unauthenticated from public PyPI (`subfp4==0.6.1`, `vllm/vllm-openai:v0.36.0`, `--gpu-memory-utilization 0.80`, text-only) after a 249,531-token prompt:
 
-Time to first token on RTX PRO 6000 was `116.7 s` with `e8_k4v2` (`9.91 GiB` cold peak) and `133.6 s` with `e8_k2v2_qjl` (`9.78 GiB` cold peak). Both passed 7/7 API checks, 12/12 native OpenAI tool calls, and 3/3 retrieval checks through 250K.
+| Configuration | Short decode | 250K decode | Active 250K peak (free VRAM) | 250K energy | Checks |
+|---|---:|---:|---:|---:|---|
+| SubFP4 + `e8_k4v2` | **63.22 tok/s** | **57.55 tok/s** | **9.94 GiB** (`5.68 GiB` free) | **3,770 mJ/tok** | 7/7 API · 12/12 tools · 3/3 retrieval |
+| SubFP4 + `e8_k2v2_qjl` | **56.94 tok/s** | **50.98 tok/s** | **9.79 GiB** (`5.83 GiB` free) | **4,150 mJ/tok** | 7/7 API · 12/12 tools · 3/3 retrieval |
 
-On a physical consumer **16 GB RTX 5070 Ti** (Windows 11 + Docker Desktop WSL2, public PyPI `subfp4==0.6.1`, `--gpu-memory-utilization 0.80`), `e8_k4v2` decoded at **63.22 tok/s** short / **57.55 tok/s** at 250K (`9.67 GiB` cold peak, **9.94 GiB** active 250K decode peak with `5.68 GiB` free, `3,770 mJ/tok`), and `e8_k2v2_qjl` decoded at **56.94 tok/s** short / **50.98 tok/s** at 250K (**9.79 GiB** active 250K decode peak with `5.83 GiB` free, `4,150 mJ/tok`); both passed 7/7 API, 12/12 tools, and 3/3 retrieval checks through 250K.
+`e8_k4v2` reached `9.67 GiB` cold peak (`+8.91 GiB` above `0.76 GiB` desktop baseline) and `370.4 s` 250K TTFT (`394.8 s` for `e8_k2v2_qjl`).
 
-Across 6 standard benchmarks (HumanEval+, GSM8K, MATH-500, MMLU-Pro, IFEval, and prompt-JSON tool calling; 796 tasks evaluated by dequantizing the deployed weights and output head to BF16 separately from live serving), Muse 30B SubFP4 averaged 86.42% vs 89.26% for dense BF16 (`HumanEval+` 91.46% vs 92.07%; largest gap on `MMLU-Pro`, 75.0% vs 83.0%). See the [Muse model card](https://huggingface.co/ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4) and [technical report](https://thalientlabs.ai/research/subfp4) for full architecture details, per-layer formats, and competitor tables.
+### Same-GPU comparison against dense BF16 (`1× RTX PRO 6000`, 250K prompt)
+
+Dense BF16 requires 57.82 GiB and cannot fit on a 16 GB card, so controlled same-GPU comparisons ran on one 96 GB RTX PRO 6000 (`vLLM 0.36.0`, `subfp4==0.6.0`; identical kernels in `0.6.1`) after a 249,669-token prompt:
+
+| Configuration | 250K decode | Active 250K peak | 250K TTFT | Decode energy |
+|---|---:|---:|---:|---:|
+| Dense BF16 | 24.32 tok/s | 57.82 GiB | 114.9 s | 16,239 mJ/tok |
+| SubFP4 + `e8_k4v2` | **77.75 tok/s** | **10.13 GiB** (`9.91` cold) | 116.7 s | **4,754 mJ/tok** |
+| SubFP4 + `e8_k2v2_qjl` | **66.87 tok/s** | **9.997 GiB** (`9.78` cold) | 133.6 s | **5,044 mJ/tok** |
+
+Both cache modes passed 7/7 API checks, 12/12 native OpenAI tool calls, and 3/3 retrieval checks through 250K.
+
+Across 5 core standard benchmarks (HumanEval+, GSM8K, MATH-500, MMLU-Pro, and IFEval; 764 tasks, greedy), Muse 30B SubFP4 averaged **86.83%** vs **89.61%** for dense BF16 (`HumanEval+` 91.46% vs 92.07%; largest gap on `MMLU-Pro`, 75.0% vs 83.0%; 6-benchmark average including prompt-JSON tools: 86.42% vs 89.26%). On the same 1× RTX PRO 6000 at 250K context, it outperformed 1-bit `Bonsai-27B Q1_0` (`71.41%` at `9.68 GiB` `Q4_0 KV` / `13.69 GiB` `Q8_0 KV`, `+15.42 pts`), beat a collapsed 1-bit Muse GGUF (`ScAGI IQ1_S`, `0.00%` at `9.27 GiB`), and matched `Ternary-Bonsai-2.5 27B PTQ1_0` (`87.50%`, paired `p = 0.65`) in `6.38 GiB` less peak VRAM (`10.13` vs `16.51 GiB` `Q4_0 KV` / `20.53 GiB` `Q8_0 KV`). See the [Muse model card](https://huggingface.co/ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4) and [technical report](https://thalientlabs.ai/research/subfp4) for full architecture details and competitor tables.
 
 ## Decode vs prefill (standalone RTX 5090 NVFP4 comparison)
 
@@ -85,7 +96,7 @@ The dense (`28672×8192`) and NVIDIA B300 MoE kernel numbers in the summary tabl
 
 ## When to use SubFP4
 
-- **Small-batch decode on Blackwell GDDR7.** Memory-bandwidth-bound inference (`B=1..32`) on RTX 5090 or RTX PRO 6000 (`sm_120a`), where halving weight bytes beats 4-bit NVFP4.
+- **Small-batch decode on Blackwell GDDR7.** Memory-bandwidth-bound inference (`B=1..32`) on RTX 5070 Ti, RTX 5090, or RTX PRO 6000 (`sm_120a`), where halving weight bytes beats 4-bit NVFP4.
 - **Long contexts under tight VRAM.** Use `E8-KV` when global KV cache size limits how much context fits on GPU.
 - **Single-GPU capacity.** Use SubFP4 when 4-bit weights exceed one GPU's VRAM, including on NVIDIA B300 (`sm_103a`).
 
