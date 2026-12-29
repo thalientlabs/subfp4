@@ -34,7 +34,7 @@ subfp4 verify --deep ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4
 
 ### Serve Muse 30B SubFP4
 
-This text-only configuration serves one request at a time on one RTX PRO 6000:
+This text-only configuration serves one request at a time through 250K context on Blackwell (verified on both a 16 GB RTX 5070 Ti desktop and a 96 GB RTX PRO 6000):
 
 ```bash
 VLLM_KV_CACHE_LAYOUT=HND SUBFP4_CPU_EMBED=1 \
@@ -42,7 +42,7 @@ vllm serve ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4 \
   --quantization subfp4_e8 --dtype bfloat16 --language-model-only \
   --kv-cache-dtype e8_k4v2 --kv-cache-dtype-skip-layers sliding_window \
   --block-size 128 --attention-backend TRITON_ATTN \
-  --kv-cache-memory-bytes 1000000000 \
+  --gpu-memory-utilization 0.80 --kv-cache-memory-bytes 1000000000 \
   --max-model-len 262144 --max-num-seqs 1 --max-num-batched-tokens 512 \
   --compilation-config '{"cudagraph_capture_sizes": [1, 2]}' \
   --enable-prefix-caching --enable-auto-tool-choice \
@@ -50,7 +50,7 @@ vllm serve ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4 \
   --port 8000
 ```
 
-For a smaller cache (`9.997 GiB` active peak at 250K), change `--kv-cache-dtype` to `e8_k2v2_qjl` and `--kv-cache-memory-bytes` to `840000000`.
+Pass `--gpu-memory-utilization 0.80` on 16 GB desktop cards so vLLM's default `0.92` startup check does not trip over desktop compositor VRAM (`--kv-cache-memory-bytes` still sizes the KV pool directly to `282,800` tokens). For a smaller cache (`9.997 GiB` active peak on RTX PRO 6000, `9.79 GiB` active decode peak on RTX 5070 Ti), change `--kv-cache-dtype` to `e8_k2v2_qjl` and `--kv-cache-memory-bytes` to `840000000`.
 
 ## Reference checkpoint
 
@@ -64,7 +64,9 @@ Measured in text-only mode on one RTX PRO 6000 (`vLLM 0.36.0`, verified `subfp4=
 | SubFP4 + `e8_k4v2` | 77.75 | 10.13 GiB | 4,754 |
 | SubFP4 + `e8_k2v2_qjl` | 66.87 | 9.997 GiB | 5,044 |
 
-Time to first token was `116.7 s` with `e8_k4v2` (`9.91 GiB` cold peak) and `133.6 s` with `e8_k2v2_qjl` (`9.78 GiB` cold peak). Both passed 7/7 API checks, 12/12 native OpenAI tool calls, and 3/3 retrieval checks through 250K.
+Time to first token on RTX PRO 6000 was `116.7 s` with `e8_k4v2` (`9.91 GiB` cold peak) and `133.6 s` with `e8_k2v2_qjl` (`9.78 GiB` cold peak). Both passed 7/7 API checks, 12/12 native OpenAI tool calls, and 3/3 retrieval checks through 250K.
+
+On a physical consumer **16 GB RTX 5070 Ti** (Windows 11 + Docker Desktop WSL2, public PyPI `subfp4==0.6.1`, `--gpu-memory-utilization 0.80`), `e8_k4v2` decoded at **63.22 tok/s** short / **57.55 tok/s** at 250K (`9.67 GiB` cold peak, **9.94 GiB** active 250K decode peak with `5.68 GiB` free, `3,770 mJ/tok`), and `e8_k2v2_qjl` decoded at **56.94 tok/s** short / **50.98 tok/s** at 250K (**9.79 GiB** active 250K decode peak with `5.83 GiB` free, `4,150 mJ/tok`); both passed 7/7 API, 12/12 tools, and 3/3 retrieval checks through 250K.
 
 Across 6 standard benchmarks (HumanEval+, GSM8K, MATH-500, MMLU-Pro, IFEval, and prompt-JSON tool calling; 796 tasks evaluated by dequantizing the deployed weights and output head to BF16 separately from live serving), Muse 30B SubFP4 averaged 86.42% vs 89.26% for dense BF16 (`HumanEval+` 91.46% vs 92.07%; largest gap on `MMLU-Pro`, 75.0% vs 83.0%). See the [Muse model card](https://huggingface.co/ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4) and [technical report](https://thalientlabs.ai/research/subfp4) for full architecture details, per-layer formats, and competitor tables.
 
@@ -96,7 +98,7 @@ The dense (`28672×8192`) and NVIDIA B300 MoE kernel numbers in the summary tabl
 
 ### Tested limits
 
-- **Physical 12 GB and 16 GB cards remain untested.** Muse 30B SubFP4 peak memory (`10.13 GiB` / `9.997 GiB`) was measured on a 96 GB RTX PRO 6000.
+- **Physical 12 GB cards remain untested.** Verified on a physical 16 GB consumer desktop card (RTX 5070 Ti) and a 96 GB RTX PRO 6000; physical 12 GB cards (e.g. RTX 5070) have not been tested directly.
 - **Text-only serving.** Only `--language-model-only` was verified; multimodal vision inference remains untested.
 - **vLLM version pin.** Serving was verified with `vLLM 0.36.0`; newer upstream builds may change `sm_120a` KV cache defaults.
 
