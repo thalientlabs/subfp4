@@ -25,7 +25,7 @@ SubFP4 is an Apache-2.0 vLLM plugin and PyTorch CUDA kernel library for NVIDIA B
 
 ### Install
 
-Run inside `vllm/vllm-openai:v0.36.0` with GPU access (CUDA 13.2, PyTorch 2.14.0+cu132). Pin vLLM to `0.36.0` because newer builds may change `sm_120a` KV cache defaults.
+Run inside `vllm/vllm-openai:v0.36.0` with GPU access (`docker run --gpus all --ipc=host`, CUDA 13.2, PyTorch 2.14.0+cu132). Pin vLLM to `0.36.0` because newer builds may change `sm_120a` KV cache defaults. `nvcc`, `g++`, and `ninja` are pre-installed in this image; first startup takes ~3 minutes for one-time kernel compilation and CUDA graph capture (cached on subsequent boots).
 
 ```bash
 pip install --no-deps "subfp4==0.6.2"
@@ -50,7 +50,7 @@ vllm serve ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4 \
   --port 8000
 ```
 
-Pass `--gpu-memory-utilization 0.80` on 16 GB desktop cards so vLLM's default `0.92` startup check does not trip over desktop compositor VRAM (`--kv-cache-memory-bytes` still sizes the KV pool directly to `282,800` tokens). For a smaller cache (`9.79 GiB` active 250K decode peak on RTX 5070 Ti, `9.997 GiB` on RTX PRO 6000), change `--kv-cache-dtype` to `e8_k2v2_qjl` and `--kv-cache-memory-bytes` to `840000000`.
+Pass `--gpu-memory-utilization 0.80` on 16 GB desktop cards so vLLM's default `0.92` startup free-memory check does not trip over desktop compositor VRAM (`--kv-cache-memory-bytes` sets the `282,800`-token KV pool directly and ignores `--gpu-memory-utilization` for KV sizing). On Windows, `SUBFP4_CPU_EMBED=1` places the `2.69 GB` embedding table in pinned host RAM (reported as ~4.2 GB of Shared GPU Memory in Task Manager while dedicated VRAM stays at `9.94 GiB` with `5.68 GiB` free). For a smaller cache (`9.79 GiB` active 250K decode peak on RTX 5070 Ti, `9.997 GiB` on RTX PRO 6000), change `--kv-cache-dtype` to `e8_k2v2_qjl` and `--kv-cache-memory-bytes` to `840000000`.
 
 ## Reference checkpoint
 
