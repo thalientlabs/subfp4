@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "subfp4"
-version = "0.6.2"
+version = "0.7.0"
 description = "SubFP4: 2-bit E8 lattice CUDA kernels, compressed E8-KV cache, and vLLM plugin for NVIDIA Blackwell"
 readme = "README.md"
 requires-python = ">=3.10"

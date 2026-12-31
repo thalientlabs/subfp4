@@ -17,6 +17,7 @@ Exact 16-bit (`2.00 bpw` payload) hardware-native Blackwell `NVFP4` (`OCP E2M1`)
 """
 from __future__ import annotations
 
+import itertools
 import math
 from collections import Counter
 from typing import Any, Dict, Optional, Tuple
@@ -222,6 +223,37 @@ def decode_all_65536_rm13(lut_u32: Optional[np.ndarray] = None) -> Tuple[np.ndar
     nibs = ((all_u32[:, None] >> shifts) & np.uint32(0xF)).astype(np.int64)
     all_f32 = E2M1_TABLE_F32[nibs]
     return all_u32, all_f32
+
+
+def build_e8_8b_vecs() -> np.ndarray:
+    """Build the canonical 256-point 8-bit E8 residual codebook (240 E8 roots + 16 axial +-2 e_i)."""
+    pts = []
+    for i, j in itertools.combinations(range(8), 2):
+        for si in (-1.0, 1.0):
+            for sj in (-1.0, 1.0):
+                v = np.zeros(8, dtype=np.float32)
+                v[i] = si
+                v[j] = sj
+                pts.append(v)
+    for signs in itertools.product((-0.5, 0.5), repeat=8):
+        if sum(1 for s in signs if s < 0.0) % 2 == 0:
+            pts.append(np.array(signs, dtype=np.float32))
+    for i in range(8):
+        for s in (-2.0, 2.0):
+            v = np.zeros(8, dtype=np.float32)
+            v[i] = s
+            pts.append(v)
+    return np.stack(pts, axis=0)
+
+
+def build_e8_8b_lut_u32() -> np.ndarray:
+    """Pack the canonical 256-point 8-bit E8 codebook into `[256]` uint32 (8x OCP E2M1 nibbles)."""
+    vecs = build_e8_8b_vecs()
+    return np.array([vec_to_u32_e2m1(v) for v in vecs], dtype=np.uint32)
+
+
+CANONICAL_E8_8B_VECS_F32 = build_e8_8b_vecs()
+CANONICAL_E8_8B_LUT_U32 = np.array([vec_to_u32_e2m1(v) for v in CANONICAL_E8_8B_VECS_F32], dtype=np.uint32)
 
 
 def _unique_perms(tup):
