@@ -158,6 +158,10 @@ python -m subfp4.z3_proofs --no-save
 pytest tests/ -v
 ```
 
+## Custom deployments & contact
+
+For teams deploying long-context inference on NVIDIA Blackwell (`RTX PRO 6000` / `B200` / `B300`) or looking for custom model compression and `E8-KV` integration, reach out at [thalientlabs.ai/#contact](https://thalientlabs.ai/#contact) (`hi@thalientlabs.ai`).
+
 ## License, prior work and citation
 
 `subfp4` is licensed under the [Apache-2.0 License](LICENSE) (Thalient Labs). `Muse-Glimmer-1.5-30B-SubFP4` retains its upstream Apache-2.0 license and Meta's `USAGE_POLICY.md`.
