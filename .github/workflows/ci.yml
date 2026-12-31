@@ -36,5 +36,5 @@ jobs:
       - name: Run CPU smoke & contract test suite
         run: pytest tests/ -v
 
-      - name: Run 22/22 Z3 SMT + NumPy codebook correctness suite
+      - name: Run 27/27 Z3 SMT + NumPy codebook correctness suite
         run: python -m subfp4.z3_proofs --no-save

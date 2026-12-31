@@ -1,85 +1,102 @@
 # SubFP4
 
-SubFP4 is an Apache-2.0 vLLM plugin and PyTorch CUDA kernel library for NVIDIA Blackwell. It compresses weights to ~2 bits and KV caches to ~3 bits so the GPU reads less data for each generated token.
+SubFP4 is an Apache-2.0 vLLM plugin and PyTorch CUDA kernel library for NVIDIA Blackwell (`sm_120a`, `sm_103a`). It combines ~2-bit mixed-codec lattice/trellis weight quantization with collision-free `E8-KV` cache compression up to `1,048,576` (`1M`) context tokens so dense 30B-class models serve in under `10 GiB` at `250K` and under `14 GiB` at `1M`.
 
-[Quickstart](#quickstart) · [How it works](#how-it-works) · [When to use](#when-to-use-subfp4) · [Reference checkpoint](#reference-checkpoint) · [Technical report](https://thalientlabs.ai/research/subfp4)
+[Quickstart](#quickstart) · [How it works](#how-it-works) · [Reference checkpoint (`v0.7.0`)](#reference-checkpoint) · [When to use](#when-to-use-subfp4) · [Verification](#verification) · [Technical report](https://thalientlabs.ai/research/subfp4)
 
-## Why SubFP4
+## Why SubFP4 (`v0.7.0`)
 
-| Metric | Results |
+All `v0.7.0` serving and quality results below are measured live end-to-end with fused `subfp4==0.7.0` inside `vllm/vllm-openai:v0.36.0` on `1× NVIDIA RTX PRO 6000` (Blackwell `sm_120a`, text-only, `20 Hz` `pynvml` / `nvidia-smi`).
+
+| Metric | Live `v0.7.0` Results (`Muse-Glimmer-1.5-30B-SubFP4`) |
 |---|---|
-| **Weights and peak VRAM** | **2.0625–2.125 bits/weight** including scales: **2.12×–2.18× smaller** than 4-bit NVFP4 (`4.50 bpw`) and **7.53×–7.76× smaller** than BF16.<br>On a physical consumer **16 GB RTX 5070 Ti** desktop, Muse 30B SubFP4 at 250K context peaked at **9.94 GiB** (`5.68 GiB` free) with `e8_k4v2` and **9.79 GiB** (`5.83 GiB` free) with `e8_k2v2_qjl`. In a controlled same-GPU comparison on RTX PRO 6000, total peak VRAM dropped **5.7× (82.5%)** vs dense BF16 (`10.13 GiB` vs `57.82 GiB`). |
-| **Decode on GDDR7** (`sm_120a`) | **Consumer RTX 5070 Ti (16 GB)** · **63.22 tok/s** short / **57.55 tok/s** at 250K (`e8_k4v2`), and **56.94** / **50.98 tok/s** (`e8_k2v2_qjl`).<br>**Same-GPU RTX PRO 6000** · **3.20× faster** decode at 250K vs dense BF16 (`77.75` vs `24.32 tok/s`).<br>**Standalone RTX 5090 benchmark** · Up to **2.00× faster** 30B decode vs measured `cuBLASLt NVFP4` at `B=1`, `1.63×` at `B=8`, and `1.26×` at `B=32`.<br>**Dense GEMV/GEMM kernel benchmark** · **1.47×–2.31× faster** than measured `cuBLASLt NVFP4` on `28672×8192` GEMV/GEMM at `B=1..32`.<br>These gains apply to memory-bandwidth-bound decode; `cuBLASLt NVFP4` leads on compute-bound `pp2048` prefill. |
-| **KV cache (`E8-KV`)** | **4.3×–5.1× smaller** total Muse KV cache at 262K (`0.835 GB` with `e8_k4v2` or `0.699 GB` with `e8_k2v2_qjl` vs `3.57 GB` BF16). Global layers alone shrink `4.8×–6.1×`.<br>Isolated `sm_120a` FlashDecoding with `e8_k4v2` ran **3.36×–4.40× faster** than PyTorch BF16 SDPA. |
-| **Energy and power** | **Consumer RTX 5070 Ti (16 GB)** · **2,241 mJ/tok** short (`141.7 W`) and **3,770 mJ/tok** at 250K (`217.0 W`).<br>**Same-GPU RTX PRO 6000** · **70.7% lower** decode energy at 250K vs dense BF16 (`4,754` vs `16,239 mJ/tok`).<br>**Standalone RTX 5090 benchmark** · **1.68× lower** decode energy at `B=1` vs `cuBLASLt NVFP4` (`3,718` vs `6,250 mJ/tok`).<br>**NVIDIA B300 MoE kernel benchmark** · Up to **348 W lower** board draw vs fused BF16 at `B=128`. |
-| **Hardware and verification** | NVIDIA Blackwell (`sm_120a`, `sm_103a`). `196/196` production `sm_120a` CUDA kernels compiled with zero register spills (`nvcc 13.2`), `22` CPU Z3/NumPy checks, `18` Linux `pytest` tests. [Apache-2.0](LICENSE). |
+| **GPU weights & peak VRAM** | **`7.48 GB`** GPU text weights (`7,483,735,856 B`; `~14.01 GB` full HF repo incl. pinned-CPU `2.69 GB` `embed_tokens` + `3.84 GB` preserved BF16 vision tensors).<br>**Live `250K` (`262,144`) active peak:** **`9.85 GiB`** (`9.22 GiB` `nvidia-smi`) with `e8_k4v2`, **`9.70 GiB`** (`9.08 GiB` smi) with `e8_k2v2_qjl` — **5.87× less peak VRAM (`-83.0%`)** than dense BF16 (`57.82 GiB`) and **2.09× less** than Meta NVFP4 (`20.60 GiB`) on the same GPU.<br>**Live `1M` (`1,048,576`, zero truncation) active peak:** **`13.55 GiB`** (`12.93 GiB` smi) with `e8_k4v2`, **`12.90 GiB`** (`12.28 GiB` smi) with `e8_k2v2_qjl` — **1M Passkey NIAH PASS** on both. |
+| **Live quality (`408`-task unsaturated + `RULER-18`)** | **Live fused `408`-task 3-bench macro** (`GPQA Diamond 198` + `AIME 24/25 60` + `LiveCodeBench v6 150`, `T=0.0`, `reasoning_effort="medium"`, `e8_k4v2`): **`80.44% ± 2.11%`** (`323/408`: GPQA **`81.31%`**, AIME **`86.67%`**, LCB v6 **`73.33%`**) — **`+10.85 pp`** (`p = 1.25e-5`) over `v0.6.2` (`69.58%`), beating `ISTA IQ2_XS` (`79.49%` @ `11.62 GiB`) in `-1.78 GiB` less VRAM, statistically tying `Ora 2.5bpw` (`82.67%` @ `11.68 GiB`, `p = 0.134`), beating `Ternary-Bonsai-2.5` (`57.66%` @ `16.51 GiB`) by **`+22.78 pp`**, and beating `Bonsai-27B Q1_0` (`20.94%` @ `9.68 GiB`) by **`+59.50 pp`**.<br>**Live fused `64K/128K/250K` `RULER-18`:** **`14/18` (`77.8%`)** on both `e8_k4v2` (`250K: 5/6`, `128K: 5/6`, `64K: 4/6`; `19/24` MK-NIAH keys, `6/6` VarTrack, `5/6` AggSum) and `e8_k2v2_qjl`, statistically indistinguishable from dense BF16 (`15/18`, `p = 1.0`). |
+| **Decode throughput & energy (`sm_120a`)** | **Same-GPU `1× RTX PRO 6000` (`250K`):** **`74.34 tok/s`** (`97.8 s` TTFT, **`4,867 mJ/tok`**) with `e8_k4v2` (`80.58 tok/s` short `B=1`) and **`64.22 tok/s`** (`100.1 s` TTFT, `5,248 mJ/tok`) with `e8_k2v2_qjl` — **3.06× faster** and **70.0% lower decode energy** than dense BF16 (`24.32 tok/s`, `16,239 mJ/tok`), and **1.40× faster** than Meta NVFP4 (`52.96 tok/s`, `7,436 mJ/tok`).<br>**Same-GPU `1× RTX PRO 6000` (`1M`):** **`67.36 tok/s`** (`627.6 s` TTFT) with `e8_k4v2`, **`56.71 tok/s`** (`626.0 s` TTFT) with `e8_k2v2_qjl`.<br>**Standalone RTX 5090 kernel benchmark:** Up to **2.00× faster** 30B decode vs measured `cuBLASLt NVFP4` at `B=1` (`1.63×` at `B=8`, `1.26×` at `B=32`); `cuBLASLt NVFP4` leads on compute-bound `pp2048` prefill. |
+| **KV cache (`collision-free 1M E8-KV`)** | **4.3×–5.1× smaller** total Muse KV cache (`e8_k4v2` at `106 B/head/tok`, `e8_k2v2_qjl` at `84 B/head/tok`, global layers compressed while sliding-window layers stay BF16). Scheduler-owned collision-free `(req_slot, req_epoch)` tracking, flattened split scratch (`<= 13.44 MB` through `c=16`), and GQA-native fused prefill scale cleanly to `1,048,576` tokens. |
+| **Kernels & formal verification** | NVIDIA Blackwell (`sm_120a`, `sm_103a`). **`71/71`** `v0.7.0` `sm_120a` CUDA kernels (`51` mixed-codec + `20` 1M E8-KV) compiled with **0 register spills and 0 B stack** (`nvcc 13.2`), **`0.346 ms`** `B=1` `461 MB E8+NVFP4+r64 head`, **`27/27` Z3 SMT theorems PROVED UNSAT** through `1M` context & `1,024` splits (`27/27` injected bugs caught). [Apache-2.0](LICENSE). |
 
 ## How it works
 
-1. Each 16-bit E8 lattice code (`E8-E2M1-1KB-RM13`) encodes eight quantized weights whose coordinates land directly on Blackwell's native `E2M1` FP4 grid.
-2. Kernels unpack codes in registers through a 2 KB shared-memory lookup table, fuse the online `RHT_128` rotation, and feed Blackwell FP4 Tensor Cores directly (`mma.sync` / `tcgen05`).
-3. Dequantized weights are never materialized in VRAM, roughly halving GDDR7 weight reads compared with 4-bit NVFP4.
-4. `E8-KV` applies the same E8 lattice compression to global attention layers while keeping sliding-window layers in BF16.
+1. **Mixed-codec ~2-bit decoder weights:** Across the 416 decoder linear projections of `Muse-Glimmer-1.5-30B-SubFP4`, each matrix uses the codec that fits its sensitivity budget:
+   - **`E8 + 16-byte E4M3 table`** (`195` matrices): 16-bit E8 lattice codes (`E8-E2M1-1KB-RM13`) decoded in registers via a 2 KB shared-memory lookup table and a 16-byte `4×4` E4M3 scale table with fused online `RHT_128`.
+   - **`2-bit L=14 16×8 cyclic trellis`** (`74` matrices): zero-table 2-bit shift-register trellis decoding in registers with `RHT_128`.
+   - **`24-bit scaled residual E8`** (`43` sensitive matrices): 16-bit base E8 code plus an 8-bit scaled E8 residual vector (`e8_res24`) for high-sensitivity projections.
+   - **`Q8_0 K/V`** (`104` `k_proj`/`v_proj` matrices): 8-bit `GS=32` K/V projections (`188.3 MB`) preserving attention key/value fidelity.
+2. **Compact `461 MB E8+NVFP4+r64 head`:** Splits the `202,048 × 6,656` output head into `8,192` hot NVFP4 rows, `193,856` cold E8 rows, and a rank-64 BF16 residual — cutting the head from `2.69 GB` BF16 to `461.45 MB` with `0.346 ms` `B=1` latency and zero full-vocab BF16 staging (`1.21 MB` `B=1` alloc delta).
+3. **Accuracy-first `Tiled W2A16` default:** Uses `W2A16` GEMV for small decode batches (`B <= 16`) and accuracy-first `Tiled W2A16` for prefill/large batches (`<= 0.29%` max rel RMS vs CPU reference; opt-in `W2A8` via `SUBFP4_E8_W2A8=1`).
+4. **Collision-free `1M E8-KV`:** Compresses global attention KV caches with E8 lattice quantization while leaving sliding-window layers in BF16, using scheduler-owned request slots (`E8KVRequestSlotManager`), automatic prefix-caching protection for `E8-KV` dtypes, and flattened Split-K FlashDecoding verified to `1,048,576` tokens.
 
 ## Quickstart
 
-### Install
+### Install inside Docker (`vllm/vllm-openai:v0.36.0`)
 
-Run inside `vllm/vllm-openai:v0.36.0` with GPU access (`docker run --gpus all --ipc=host`, CUDA 13.2, PyTorch 2.14.0+cu132). Pin vLLM to `0.36.0` because newer builds may change `sm_120a` KV cache defaults. `nvcc`, `g++`, and `ninja` are pre-installed in this image; first startup takes ~3 minutes for one-time kernel compilation and CUDA graph capture (cached on subsequent boots).
+Pin vLLM to `0.36.0` (CUDA 13.2, PyTorch 2.14.0+cu132); newer builds may change `sm_120a` KV cache defaults. `nvcc`, `g++`, and `ninja` are pre-installed in this image. First startup takes ~2–3 minutes for one-time kernel compilation and CUDA graph capture (cached on subsequent boots).
 
 ```bash
-pip install --no-deps "subfp4==0.6.2"
+docker run --rm --gpus all --ipc=host -p 8000:8000 \
+  -v ~/.cache/huggingface:/root/.cache/huggingface \
+  vllm/vllm-openai:v0.36.0 \
+  bash -lc 'pip install --no-deps "subfp4==0.7.0" && \
+    VLLM_KV_CACHE_LAYOUT=HND SUBFP4_CPU_EMBED=1 \
+    vllm serve ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4 \
+      --quantization subfp4_e8 --dtype bfloat16 --language-model-only \
+      --kv-cache-dtype e8_k4v2 --kv-cache-dtype-skip-layers sliding_window \
+      --block-size 128 --attention-backend TRITON_ATTN \
+      --gpu-memory-utilization 0.80 --kv-cache-memory-bytes 1000000000 \
+      --max-model-len 262144 --max-num-seqs 1 --max-num-batched-tokens 512 \
+      --compilation-config "{\"cudagraph_capture_sizes\": [1, 2]}" \
+      --no-enable-prefix-caching --enable-auto-tool-choice \
+      --tool-call-parser muse --reasoning-parser muse \
+      --port 8000'
+```
+
+Or install and verify inside an existing `vllm/vllm-openai:v0.36.0` container:
+
+```bash
+pip install --no-deps "subfp4==0.7.0"
 subfp4 verify --deep ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4
 ```
 
-### Serve Muse 30B SubFP4
+### Serve `262K` or `1M` (`1,048,576`) context
 
-This text-only configuration serves one request at a time through 250K context on Blackwell (verified on both a 16 GB RTX 5070 Ti desktop and a 96 GB RTX PRO 6000):
-
-```bash
-VLLM_KV_CACHE_LAYOUT=HND SUBFP4_CPU_EMBED=1 \
-vllm serve ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4 \
-  --quantization subfp4_e8 --dtype bfloat16 --language-model-only \
-  --kv-cache-dtype e8_k4v2 --kv-cache-dtype-skip-layers sliding_window \
-  --block-size 128 --attention-backend TRITON_ATTN \
-  --gpu-memory-utilization 0.80 --kv-cache-memory-bytes 1000000000 \
-  --max-model-len 262144 --max-num-seqs 1 --max-num-batched-tokens 512 \
-  --compilation-config '{"cudagraph_capture_sizes": [1, 2]}' \
-  --enable-prefix-caching --enable-auto-tool-choice \
-  --tool-call-parser muse --reasoning-parser muse \
-  --port 8000
-```
-
-Pass `--gpu-memory-utilization 0.80` on 16 GB desktop cards so vLLM's default `0.92` startup free-memory check does not trip over desktop compositor VRAM (`--kv-cache-memory-bytes` sets the `282,800`-token KV pool directly and ignores `--gpu-memory-utilization` for KV sizing). On Windows, `SUBFP4_CPU_EMBED=1` places the `2.69 GB` embedding table in pinned host RAM (reported as ~4.2 GB of Shared GPU Memory in Task Manager while dedicated VRAM stays at `9.94 GiB` with `5.68 GiB` free). For a smaller cache (`9.79 GiB` active 250K decode peak on RTX 5070 Ti, `9.997 GiB` on RTX PRO 6000), change `--kv-cache-dtype` to `e8_k2v2_qjl` and `--kv-cache-memory-bytes` to `840000000`.
+- **`262K` compact cache (`9.70 GiB` active peak on RTX PRO 6000):** swap `--kv-cache-dtype e8_k4v2 --kv-cache-memory-bytes 1000000000` for `--kv-cache-dtype e8_k2v2_qjl --kv-cache-memory-bytes 840000000` (`299,764` KV tokens, `1.14× 262K`).
+- **`1M` (`1,048,576`) context (`13.55 GiB` `e8_k4v2` / `12.90 GiB` `e8_k2v2_qjl` on RTX PRO 6000):** set `--max-model-len 1048576 --max-num-batched-tokens 4096 --kv-cache-memory-bytes 3700000000` (for `e8_k4v2`, `1,087,243` KV tokens) or `3000000000` (for `e8_k2v2_qjl`, `1,112,433` KV tokens) with `SUBFP4_E8_KV_PREFILL_TILE_TOKENS=16384`.
+- **`SUBFP4_CPU_EMBED=1`:** streams the `2.69 GB` BF16 `embed_tokens` table directly into pinned host RAM (`0 MB` GPU load spike). `subfp4==0.7.0` also automatically disables vLLM automatic prefix caching when an `E8-KV` cache dtype is active.
+- **Backward compatibility (`subfp4==0.6.2`):** `subfp4==0.7.0` continues to verify and load prior `v0.6.2` checkpoints (pinned at `revision="v0.6.2"` on Hugging Face).
 
 ## Reference checkpoint
 
-**[ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4](https://huggingface.co/ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4)**
+**[ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4](https://huggingface.co/ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4)** (`7.48 GB` GPU text weights across 7 safetensors shards, `~14.01 GB` full HF repository).
 
-### Consumer 16 GB desktop (`1× RTX 5070 Ti`, Windows 11 + Docker WSL2)
+### Live `250K` & `1M` telemetry (`1× RTX PRO 6000`, `subfp4==0.7.0`, `vLLM 0.36.0`)
 
-Verified unauthenticated from public PyPI (`subfp4==0.6.1`; `0.6.2` is a docs/metadata-only patch with identical kernels, `vllm/vllm-openai:v0.36.0`, `--gpu-memory-utilization 0.80`, text-only) after a 249,531-token prompt:
+Measured from a `0.0 MiB` GPU baseline with `20 Hz` `pynvml` and `nvidia-smi` polling (text-only `--language-model-only`):
 
-| Configuration | Short decode | 250K decode | Active 250K peak (free VRAM) | 250K energy | Checks |
-|---|---:|---:|---:|---:|---|
-| SubFP4 + `e8_k4v2` | **63.22 tok/s** | **57.55 tok/s** | **9.94 GiB** (`5.68 GiB` free) | **3,770 mJ/tok** | 7/7 API · 12/12 tools · 3/3 retrieval |
-| SubFP4 + `e8_k2v2_qjl` | **56.94 tok/s** | **50.98 tok/s** | **9.79 GiB** (`5.83 GiB` free) | **4,150 mJ/tok** | 7/7 API · 12/12 tools · 3/3 retrieval |
+| Context | KV mode | Cold peak (`pynvml`) | Active peak (`pynvml` / `smi`) | Short `B=1` decode | Long decode | TTFT | Decode energy | Live checks |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| `262,144` (`250K`) | `e8_k4v2` (`1.00 GB` KV) | `9.82 GiB` | **`9.85 GiB`** / `9.22 GiB` | `80.58 tok/s` | **`74.34 tok/s`** | `97.8 s` | **`4,867 mJ/tok`** | 7/7 API · 12/12 tools · 3/3 NIAH |
+| `262,144` (`250K`) | `e8_k2v2_qjl` (`0.84 GB` KV) | `9.68 GiB` | **`9.70 GiB`** / `9.08 GiB` | `69.80 tok/s` | **`64.22 tok/s`** | `100.1 s` | `5,248 mJ/tok` | 7/7 API · 12/12 tools · 3/3 NIAH |
+| `1,048,576` (`1M`) | `e8_k4v2` (`3.70 GB` KV) | `12.42 GiB` | **`13.55 GiB`** / `12.93 GiB` | — | **`67.36 tok/s`** | `627.6 s` | `6,090 mJ/tok` | 0-trunc (`1,048,448`) · 1M NIAH PASS |
+| `1,048,576` (`1M`) | `e8_k2v2_qjl` (`3.00 GB` KV) | `11.77 GiB` | **`12.90 GiB`** / `12.28 GiB` | — | **`56.71 tok/s`** | `626.0 s` | `6,912 mJ/tok` | 0-trunc (`1,048,448`) · 1M NIAH PASS |
 
-`e8_k4v2` reached `9.67 GiB` cold peak (`+8.91 GiB` above `0.76 GiB` desktop baseline) and `370.4 s` 250K TTFT (`394.8 s` for `e8_k2v2_qjl`).
+### Live fused `408`-task unsaturated suite & `RULER-18` (`1× RTX PRO 6000`)
 
-### Same-GPU comparison against dense BF16 (`1× RTX PRO 6000`, 250K prompt)
+Evaluated live through the serving engine (`T=0.0`, `reasoning_effort="medium"`, exact same-prompt paired comparisons across `N=408` tasks and `18` long-context RULER tasks at `64K/128K/250K`):
 
-Dense BF16 requires 57.82 GiB and cannot fit on a 16 GB card, so controlled same-GPU comparisons ran on one 96 GB RTX PRO 6000 (`vLLM 0.36.0`, `subfp4==0.6.0`; identical kernels in `0.6.1` and `0.6.2`) after a 249,669-token prompt:
+| Model (KV mode) | 250K peak (PRO 6000) | GPQA Diamond (`198`) | AIME 24/25 (`60`) | LiveCodeBench v6 (`150`) | 3-Bench Macro ± SE (`408`) | Paired `p` vs `v0.7.0` | `RULER-18` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Muse Dense BF16 (`BF16 KV`) | `57.82 GiB` | `88.38%` | `91.67%` | `81.33%` | `87.13% ± 1.77%` (`352`) | `2.04e-4` | `15/18` (`83.3%`) |
+| Muse Meta NVFP4 (`BF16 KV`) | `20.60 GiB` | `83.84%` | `88.33%` | `81.33%` | `84.50% ± 1.95%` (`341`) | `0.022` | `18/18` (`100%`) |
+| Muse `UD-IQ2_XXS` (`Q8_0 KV`) | `13.06 GiB` | `86.87%` | `88.33%` | `77.33%` | `84.18% ± 1.96%` (`341`) | `0.020` | `18/18` (`100%`) |
+| Muse `Ora 2.5bpw` (`Q8_0 KV`) | `11.68 GiB` | `85.35%` | `86.67%` | `76.00%` | `82.67% ± 2.05%` (`335`) | `0.134` (tie) | `17/18` (`94.4%`) |
+| **Muse SubFP4 `v0.7.0` (`e8_k4v2`)** | **`9.85 GiB`** | **`81.31%`** (`161`) | **`86.67%`** (`52`) | **`73.33%`** (`110`) | **`80.44% ± 2.11%`** (`323`) | — | **`14/18`** (`77.8%`) |
+| Muse `ISTA IQ2_XS` (`Q8_0 KV`) | `11.62 GiB` | `81.82%` | `83.33%` | `73.33%` | `79.49% ± 2.20%` (`322`) | `1.000` | `17/18` (`94.4%`) |
+| Muse SubFP4 `v0.6.2` (`e8_k4v2`) | `10.13 GiB` | `74.75%` | `70.00%` | `64.00%` | `69.58% ± 2.58%` (`286`) | `1.25e-5` | `12/18` (`66.7%`) |
+| `Ternary-Bonsai-2.5 27B PTQ1_0` | `16.51 GiB` (`Q4_0 KV`) | `63.64%` | `63.33%` | `46.00%` | `57.66% ± 2.73%` (`233`) | `6.01e-19` | `18/18` (`100%`) |
+| `Bonsai-27B Q1_0` | `9.68 GiB` (`Q4_0 KV`) | `32.83%` | `6.67%` | `23.33%` | `20.94% ± 1.93%` (`104`) | `1.02e-60` | `8/18` (`44.4%`) |
 
-| Configuration | 250K decode | Active 250K peak | 250K TTFT | Decode energy |
-|---|---:|---:|---:|---:|
-| Dense BF16 | 24.32 tok/s | 57.82 GiB | 114.9 s | 16,239 mJ/tok |
-| SubFP4 + `e8_k4v2` | **77.75 tok/s** | **10.13 GiB** (`9.91` cold) | 116.7 s | **4,754 mJ/tok** |
-| SubFP4 + `e8_k2v2_qjl` | **66.87 tok/s** | **9.997 GiB** (`9.78` cold) | 133.6 s | **5,044 mJ/tok** |
-
-Both cache modes passed 7/7 API checks, 12/12 native OpenAI tool calls, and 3/3 retrieval checks through 250K.
-
-Across 5 core standard benchmarks (HumanEval+, GSM8K, MATH-500, MMLU-Pro, and IFEval; 764 tasks, greedy), Muse 30B SubFP4 averaged **86.83%** vs **89.61%** for dense BF16 (`HumanEval+` 91.46% vs 92.07%; largest gap on `MMLU-Pro`, 75.0% vs 83.0%; 6-benchmark average including prompt-JSON tools: 86.42% vs 89.26%). On the same 1× RTX PRO 6000 at 250K context, it outperformed 1-bit `Bonsai-27B Q1_0` (`71.41%` at `9.68 GiB` `Q4_0 KV` / `13.69 GiB` `Q8_0 KV`, `+15.42 pts`), beat a collapsed 1-bit Muse GGUF (`ScAGI IQ1_S`, `0.00%` at `9.27 GiB`), and matched `Ternary-Bonsai-2.5 27B PTQ1_0` (`87.50%`, paired `p = 0.65`) in `6.38 GiB` less peak VRAM (`10.13` vs `16.51 GiB` `Q4_0 KV` / `20.53 GiB` `Q8_0 KV`). See the [Muse model card](https://huggingface.co/ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4) and [technical report](https://thalientlabs.ai/research/subfp4) for full architecture details and competitor tables.
+See the [Muse-Glimmer-1.5-30B-SubFP4 model card](https://huggingface.co/ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4) and [technical report](https://thalientlabs.ai/research/subfp4) for full latency, energy, and per-length RULER breakdowns.
 
 ## Decode vs prefill (standalone RTX 5090 NVFP4 comparison)
 
@@ -92,26 +109,23 @@ A standalone CUDA-graph benchmark compared a 52-layer SubFP4 30B model against m
 | Decode, batch 32 | 2,303.8 | 1,826.6 | SubFP4 by 1.26× |
 | Prefill, 2,048 tokens | 8,207 | 16,950 | NVFP4 by 2.07× |
 
-The dense (`28672×8192`) and NVIDIA B300 MoE kernel numbers in the summary table measure individual kernels or layers separately from live vLLM serving; see the [technical report](https://thalientlabs.ai/research/subfp4) for complete curves.
-
 ## When to use SubFP4
 
-- **Small-batch decode on Blackwell GDDR7.** Memory-bandwidth-bound inference (`B=1..32`) on RTX 5070 Ti, RTX 5090, or RTX PRO 6000 (`sm_120a`), where halving weight bytes beats 4-bit NVFP4.
-- **Long contexts under tight VRAM.** Use `E8-KV` when global KV cache size limits how much context fits on GPU.
+- **Memory-bandwidth-bound decode on Blackwell (`sm_120a`).** Single-stream and small-batch inference (`B=1..32`) on Blackwell workstations and consumer GPUs where ~2-bit weights beat 4-bit NVFP4 on both VRAM and decode speed.
+- **Ultra-long contexts (`262K`–`1M`) under tight VRAM.** Use `collision-free 1M E8-KV` when global KV cache memory limits context length.
 - **Single-GPU capacity.** Use SubFP4 when 4-bit weights exceed one GPU's VRAM, including on NVIDIA B300 (`sm_103a`).
 
 ### When not to use it
 
 - **Non-Blackwell GPUs.** Requires Blackwell `sm_120a` or `sm_103a`. B200 (`sm_100a`) dispatch is experimental and unqualified; Hopper, Ada, and Ampere are unsupported.
 - **Compute-bound prefill.** Native `cuBLASLt NVFP4` is 2.07× faster on dense `pp2048` prefill (`16,950` vs `8,207 tok/s` on RTX 5090).
-- **B300 workloads that already fit in 4-bit.** On NVIDIA B300 (`8.0 TB/s` HBM3e), register unpacking hits an ALU ceiling near `2.0 TB/s` in MoE kernel benchmarks, trailing an analytical 75%-BW `tcgen05` NVFP4 roofline when 4-bit fits.
-- **16 GB+ GPUs where 2.5 bpw GGUFs fit with FP16 KV.** At 250K on RTX PRO 6000, higher-bitrate 2.5 bpw GGUFs with `FP16 KV` (`~13.0 GiB` peak) decoded faster (`88–91 tok/s`, though prefill was slower at `~185 s`) and scored higher on multi-file DeepSWE tasks.
+- **16 GB+ GPUs where 2.5 bpw GGUFs fit with `FP16 KV` at `250K`.** At `250K` on RTX PRO 6000, higher-bitrate `2.5 bpw` GGUFs with `FP16 KV` (`~13.0 GiB` peak) decode faster (`88–91 tok/s`, though prefill is slower at `~185 s`).
 
 ### Tested limits
 
-- **Physical 12 GB cards remain untested.** Verified on a physical 16 GB consumer desktop card (RTX 5070 Ti) and a 96 GB RTX PRO 6000; physical 12 GB cards (e.g. RTX 5070) have not been tested directly.
+- **Physical 12 GB (`262K`) and 16 GB (`1M`) consumer desktop cards not yet directly run on `v0.7.0`.** All `v0.7.0` serving, VRAM, and quality numbers above were measured live on `1× RTX PRO 6000` (Blackwell `sm_120a`, text-only). Direct physical desktop runs on 12 GB and 16 GB Blackwell consumer cards for `v0.7.0` are pending.
 - **Text-only serving.** Only `--language-model-only` was verified; multimodal vision inference remains untested.
-- **vLLM version pin.** Serving was verified with `vLLM 0.36.0`; newer upstream builds may change `sm_120a` KV cache defaults.
+- **vLLM version pin.** Serving was verified with `vLLM 0.36.0` (`vllm/vllm-openai:v0.36.0`); newer upstream builds may change `sm_120a` KV cache defaults.
 
 ## Python API
 
@@ -136,7 +150,7 @@ y = subfp4.e8_gemm_w2a8(
 
 ## Verification
 
-All 196 production `sm_120a` CUDA kernels compiled with zero register spills and 0 B stack allocation under `nvcc 13.2`. Run the 22 CPU Z3/NumPy invariant checks and 18 Linux `pytest` tests from the repository root:
+All `71/71` `v0.7.0` `sm_120a` CUDA kernels (`51` mixed-codec kernels in `subfp4_mixed_sm120.cu` + `20` `1M` E8-KV kernels in `subfp4_e8_kv_sm120.cu`) compiled with zero register spills and `0 B` stack allocation under `nvcc 13.2`, with `<= 0.32%` max rel RMS vs CPU references across all weight codecs and `<= 0.49%` E8-KV prefill/decode parity. Run the `27/27` Z3 SMT formal proofs and CPU `pytest` suite from the repository root:
 
 ```bash
 pip install -e ".[proofs,dev]"
