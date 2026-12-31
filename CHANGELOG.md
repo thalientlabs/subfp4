@@ -2,6 +2,25 @@
 
 All notable changes to `subfp4` are documented in this file.
 
+## [0.7.0] — 2026-12-31
+
+### Added
+- **Mixed-codec Blackwell `sm_120a` kernel suite (`subfp4_mixed_sm120.cu`, `e8_8b_lut_const.cuh`, `ops_mixed.py`, `vllm_plugin.py`):**
+  - 51 `sm_120a` CUDA kernels compiled with 0 register spills, 0 spill loads/stores, and 0 B stack frame (`nvcc 13.2`).
+  - Supports `E8 + 16-byte E4M3 table` (`e8_table16`, including fused dual-table `gate_proj`/`up_proj`), `2-bit L=14 16×8 cyclic trellis` (`trellis_l14`), `24-bit scaled residual E8` (`e8_res24`), `Q8_0 K/V` (`GS=32`), and compact `461 MB E8+NVFP4+r64 head` (`e8_hot_nvfp4_r64`: `0.346 ms` `B=1` full-vocab latency, `1.21 MB` `B=1` alloc delta, 0 full-vocab BF16 staging).
+  - Accuracy-first `Tiled W2A16` default (`<= 0.32%` max rel RMS vs CPU across all codecs; opt-in `W2A8` via `SUBFP4_E8_W2A8=1`), with full backward compatibility for `v0.6.2` checkpoints.
+- **Collision-free `1M` (`1,048,576`) `E8-KV` cache (`subfp4_e8_kv_sm120.cu`, `ops_e8_kv.py`, `vllm_e8_kv_plugin.py`):**
+  - 20 `sm_120a` CUDA kernels compiled with 0 register spills and 0 B stack (`nvcc 13.2`).
+  - Scheduler-owned collision-free `(req_slot, req_epoch)` tracking (`E8KVRequestSlotManager`) with post-reorder hook and automatic prefix-caching disable for `E8-KV` dtypes, flattened Split-K scratch (`<= 13.44 MB` through `c=16`), and GQA-native fused prefill verified up to `1,048,576` tokens (`1M`, zero truncation).
+- **Expanded formal verification & CPU tests:**
+  - `27/27` Z3 SMT theorems PROVED UNSAT (`27/27` injected bugs caught), adding 5 `1M E8-KV` theorems (`E8KV_1M_T1..T5`) covering 3 wire modes, `size_t` 1M indexing through `1,024` splits, radial-gain overflow safety, collision-free slots, and flattened split scratch.
+  - Added `tests/test_v070_mixed_and_1m_kv.py` covering bit-exact CPU dequantization, mixed-codec dispatch, checkpoint export/deep verify, 1M E8-KV invariants, and public-hygiene verification.
+
+### Verified (live `1× RTX PRO 6000`, `vLLM 0.36.0`, text-only)
+- **Live `250K` (`262,144`):** `9.85 GiB` (`9.22 GiB` smi) active peak @ `74.34 tok/s` (`97.8 s` TTFT, `4,867 mJ/tok`) with `e8_k4v2`; `9.70 GiB` (`9.08 GiB` smi) @ `64.22 tok/s` (`100.1 s` TTFT) with `e8_k2v2_qjl`; `7/7` API, `12/12` native OpenAI tools, `3/3` NIAH on both.
+- **Live `1M` (`1,048,576`, zero truncation):** `13.55 GiB` (`12.93 GiB` smi) active peak @ `67.36 tok/s` (`627.6 s` TTFT) with `e8_k4v2`; `12.90 GiB` (`12.28 GiB` smi) @ `56.71 tok/s` (`626.0 s` TTFT) with `e8_k2v2_qjl`; `1M` Passkey NIAH PASS on both.
+- **Live fused quality (`e8_k4v2`, `T=0.0`, `reasoning_effort="medium"`):** `80.44% ± 2.11%` (`323/408`: GPQA Diamond `81.31%`, AIME 24/25 `86.67%`, LiveCodeBench v6 `73.33%`) — `+10.85 pp` (`p = 1.25e-5`) over `v0.6.2` (`69.58%`); `14/18` (`77.8%`) on `64K/128K/250K` `RULER-18` (statistically indistinguishable from dense BF16 `15/18`, `p = 1.0`).
+
 ## [0.6.2] — 2026-12-29
 
 ### Changed

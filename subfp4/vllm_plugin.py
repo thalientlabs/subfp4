@@ -65,6 +65,18 @@ from .ops_e8 import (
     pack_e8,
     pack_e8_moe,
 )
+from .ops_mixed import (
+    SubFP4MixedRuntime,
+    compute_cold_row_ids,
+    e8_hot_nvfp4_r64_lm_head,
+    e8_res24_gemm,
+    e8_table16_fused2_gemm,
+    e8_table16_gemm,
+    pack_e8_res24_sm120,
+    pack_e8_table16_sm120,
+    pack_t4x4_e4m3_to_u32,
+    trellis_l14_gemm,
+)
 from .ops_muse_v5 import (
     DEFAULT_SCALE4_LEVELS,
     MuseV5Runtime,
@@ -2579,9 +2591,20 @@ def _audit_model_cuda_tensors(model: nn.Module) -> Dict[str, Any]:
         elif "layers." in low:
             if "q8_" in low:
                 buckets["decoder_q8_0_kv"] += nb
-            elif "m5_weight" in low or "m5_q_weight" in low or "e8_codes" in low:
+            elif (
+                "m5_weight" in low
+                or "m5_q_weight" in low
+                or "s7_weight" in low
+                or "s7_q_weight" in low
+                or "s7_res8" in low
+                or "s7_q_res8" in low
+                or "s7_trellis" in low
+                or "trellis_weights" in low
+                or "e8_codes" in low
+                or "e8_res8_codes" in low
+            ):
                 buckets["decoder_e8_scale4_weights"] += nb
-            elif any(k in low for k in ("scales_idx4", "alpha", "rht")):
+            elif any(k in low for k in ("scales_idx4", "alpha", "beta", "rht", "table16")):
                 buckets["decoder_e8_scale4_scales_meta"] += nb
             else:
                 buckets["decoder_rope_other"] += nb
@@ -3010,11 +3033,922 @@ class SubFP4MuseV5NVFP4R64LMHeadMethod(UnquantizedEmbeddingMethod):
 
 
 # =============================================================================
+# 3C. Mixed-Codec Dense Engine (`muse_mixed_v2`: `e8_table16` + `trellis_l14`
+#     + `e8_res24` + `q8_0` + `e8_hot_nvfp4_r64` compact `lm_head`)
+# =============================================================================
+_MIXED_PACK_COUNTER = 0
+_MIXED_FUSED2_COUNT = 0
+_MIXED_FUSED2_DISTINCT_COUNT = 0
+_MIXED_FUSED2_SHARD_IDS_SEEN: set[str] = set()
+
+
+def _prewarm_mixed_runtime(max_k: int, use_w2a8: bool = False) -> None:
+    rt = SubFP4MixedRuntime.get()
+    k_warm = max(6656, int(max_k))
+    rt.ensure_f16_scratch("x_f16", 16, k_warm)
+    rt.ensure_bf16_scratch("x_rot_bf16", (16 if use_w2a8 else 64) * k_warm)
+    rt.ensure_f32_scratch("tok_scales", 16)
+    rt.ensure_sk_scratch(16384 * 4 * 4, 4096)
+    if use_w2a8:
+        rt.ensure_mxfp8_scratch(512, k_warm)
+    else:
+        rt.ensure_bf16_scratch("w_dequant_bf16", 16 * 1024 * 1024)
+
+
+def _make_partitioned_2d_fallback_loader(
+    output_partition_sizes: Sequence[int],
+    is_u16: bool = False,
+):
+    """Fallback loader for unit tests when vLLM's `LinearBase` does not supply `weight_loader`."""
+    offsets: List[int] = []
+    acc = 0
+    for sz in output_partition_sizes:
+        offsets.append(acc)
+        acc += int(sz)
+
+    def _loader(param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: Any = None) -> None:
+        src = loaded_weight
+        if is_u16 and param.dtype == torch.uint16 and src.dtype == torch.int16:
+            src = src.view(torch.uint16)
+        if loaded_shard_id is not None and len(output_partition_sizes) > 1:
+            sid = int(loaded_shard_id)
+            off = offsets[sid]
+            sz = int(output_partition_sizes[sid])
+            param.data[off : off + sz].copy_(src.to(dtype=param.dtype))
+        else:
+            param.data.copy_(src.to(dtype=param.dtype))
+
+    return _loader
+
+
+def _resolve_shard_slot(loaded_shard_id: Any, n_parts: int) -> int:
+    if isinstance(loaded_shard_id, int):
+        return loaded_shard_id
+    s = str(loaded_shard_id).strip().lower()
+    if s in ("0", "gate", "gate_proj", "w1"):
+        return 0
+    if s in ("1", "up", "up_proj", "w3"):
+        return 1
+    idx = int(s)
+    if not (0 <= idx < n_parts):
+        raise ValueError(f"Shard index {idx} out of range [0, {n_parts})")
+    return idx
+
+
+class SubFP4E8Table16LinearMethod(LinearMethodBase):
+    """
+    Zero-BF16-OOM `e8_table16` linear method (`16b E8` + 4-level `idx4` + per-matrix 16-byte
+    learned E4M3 magnitude table). Supports both standalone projections and 2-partition fused
+    projections (e.g., `mlp.gate_up_proj`) with distinct per-partition `[4, 4]` magnitude tables
+    sharing a single activation transform (`e8_table16_fused2_gemm`).
+    """
+
+    def __init__(self, quant_config: "SubFP4Config") -> None:
+        self.quant_config = quant_config
+
+    def create_weights(
+        self,
+        layer: nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs: Any,
+    ) -> None:
+        del input_size, output_size, params_dtype
+        part_sizes = [int(s) for s in output_partition_sizes]
+        total_out = sum(part_sizes)
+        K = int(input_size_per_partition)
+        if total_out % 64 != 0 or K % 128 != 0:
+            raise ValueError(
+                f"SubFP4 e8_table16 requires N%64==0 and K%128==0, got ({total_out}, {K})"
+            )
+        if len(part_sizes) > 1 and any(s % 64 != 0 for s in part_sizes):
+            raise ValueError(
+                f"SubFP4 fused e8_table16 requires each partition N_i%64==0, got {part_sizes}"
+            )
+        layer.s7_output_size = total_out
+        layer.s7_input_size = K
+        layer.s7_partition_sizes = part_sizes
+
+        base_loader = extra_weight_attrs.get("weight_loader")
+        u16_loader = (
+            _make_u16_compatible_loader(base_loader)
+            if base_loader is not None
+            else _make_partitioned_2d_fallback_loader(part_sizes, is_u16=True)
+        )
+        f32_loader = (
+            base_loader
+            if base_loader is not None
+            else _make_partitioned_2d_fallback_loader(part_sizes, is_u16=False)
+        )
+        common_attrs = {k: v for k, v in extra_weight_attrs.items() if k != "weight_loader" and v is not None}
+
+        e8_codes = nn.Parameter(torch.empty((total_out, K // 8), dtype=torch.uint16), requires_grad=False)
+        set_weight_attrs(e8_codes, {**common_attrs, "output_dim": 0, "input_dim": 1, "weight_loader": u16_loader})
+        layer.register_parameter("e8_codes", e8_codes)
+
+        e8_scales_idx4 = nn.Parameter(torch.empty((total_out, K // 128), dtype=torch.uint16), requires_grad=False)
+        set_weight_attrs(e8_scales_idx4, {**common_attrs, "output_dim": 0, "input_dim": 1, "weight_loader": u16_loader})
+        layer.register_parameter("e8_scales_idx4", e8_scales_idx4)
+
+        e8_alpha_row = nn.Parameter(torch.empty((total_out,), dtype=torch.float32), requires_grad=False)
+        set_weight_attrs(e8_alpha_row, {**common_attrs, "output_dim": 0, "input_dim": None, "weight_loader": f32_loader})
+        layer.register_parameter("e8_alpha_row", e8_alpha_row)
+
+        n_parts = len(part_sizes)
+        tbl_shape = (4, 4) if n_parts == 1 else (n_parts, 4, 4)
+        e8_table16 = nn.Parameter(torch.zeros(tbl_shape, dtype=torch.uint8), requires_grad=False)
+
+        def _table16_loader(param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: Any = None) -> None:
+            src = loaded_weight.to(dtype=torch.uint8)
+            if n_parts == 1:
+                param.data.copy_(src.reshape(4, 4))
+            elif loaded_shard_id is not None:
+                sid = _resolve_shard_slot(loaded_shard_id, n_parts)
+                _MIXED_FUSED2_SHARD_IDS_SEEN.add(f"{loaded_shard_id}->{sid}")
+                param.data[sid].copy_(src.reshape(4, 4))
+            elif src.ndim == 3 and int(src.shape[0]) == n_parts:
+                param.data.copy_(src.reshape(n_parts, 4, 4))
+            else:
+                _MIXED_FUSED2_SHARD_IDS_SEEN.add("None")
+                tbl = src.reshape(4, 4)
+                for i in range(n_parts):
+                    param.data[i].copy_(tbl)
+
+        set_weight_attrs(e8_table16, {"weight_loader": _table16_loader})
+        layer.register_parameter("e8_table16", e8_table16)
+
+        if self.quant_config.apply_rht128:
+            e8_rht_signs = nn.Parameter(torch.ones((K,), dtype=torch.int8), requires_grad=False)
+            set_weight_attrs(e8_rht_signs, {"weight_loader": _make_linear_rht_signs_loader(layer)})
+            layer.register_parameter("e8_rht_signs", e8_rht_signs)
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        if hasattr(layer, "s7_weight"):
+            return
+        part_sizes = list(getattr(layer, "s7_partition_sizes", [int(layer.e8_codes.shape[0])]))
+        n_parts = len(part_sizes)
+        tbl_raw = layer.e8_table16.data.detach().cpu()
+        if n_parts == 1:
+            t_words_list = [pack_t4x4_e4m3_to_u32(tbl_raw.reshape(4, 4))]
+        else:
+            t_words_list = [pack_t4x4_e4m3_to_u32(tbl_raw[i].reshape(4, 4)) for i in range(n_parts)]
+
+        packed = pack_e8_table16_sm120(
+            layer.e8_codes.data, layer.e8_scales_idx4.data, layer.e8_alpha_row.data,
+            tbl_raw[0] if n_parts > 1 else tbl_raw,
+        )
+        rht_signs = (
+            layer.e8_rht_signs.data.to(device=packed["weight"].device, dtype=torch.float32).contiguous()
+            if hasattr(layer, "e8_rht_signs")
+            else None
+        )
+        for attr in ("e8_codes", "e8_scales_idx4", "e8_alpha_row", "e8_table16", "e8_rht_signs"):
+            if hasattr(layer, attr):
+                delattr(layer, attr)
+
+        layer.register_buffer("s7_weight", packed["weight"])
+        layer.register_buffer("s7_scales_idx4", packed["scales_idx4"])
+        layer.register_buffer("s7_alpha_row", packed["alpha_row"])
+        layer.register_buffer("s7_rht_signs", rht_signs)
+        layer.s7_t_words_list = t_words_list
+        layer.s7_partition_sizes = part_sizes
+
+        global _MIXED_PACK_COUNTER, _MIXED_FUSED2_COUNT, _MIXED_FUSED2_DISTINCT_COUNT
+        if n_parts == 2:
+            _MIXED_FUSED2_COUNT += 1
+            is_dist = t_words_list[0] != t_words_list[1]
+            if is_dist:
+                _MIXED_FUSED2_DISTINCT_COUNT += 1
+            if _MIXED_FUSED2_COUNT in (1, 52) or (is_dist and _MIXED_FUSED2_DISTINCT_COUNT == 1):
+                print(
+                    f"[subfp4 e8_table16 fused2] count={_MIXED_FUSED2_COUNT} distinct_so_far={_MIXED_FUSED2_DISTINCT_COUNT} "
+                    f"part_sizes={part_sizes} distinct={is_dist} shards_seen={sorted(_MIXED_FUSED2_SHARD_IDS_SEEN)} "
+                    f"t0=0x{t_words_list[0][0]:08x} t1=0x{t_words_list[1][0]:08x}",
+                    flush=True,
+                )
+        _MIXED_PACK_COUNTER += 1
+        if (_MIXED_PACK_COUNTER % 24) == 0:
+            torch.cuda.empty_cache()
+        _prewarm_mixed_runtime(int(getattr(layer, "s7_input_size", 6656)), use_w2a8=self.quant_config.mixed_v2_w2a8)
+
+    def apply(self, layer: nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
+        part_sizes = layer.s7_partition_sizes
+        t_words_list = layer.s7_t_words_list
+        rht_signs = getattr(layer, "s7_rht_signs", None)
+        use_a8 = self.quant_config.mixed_v2_w2a8
+        if len(part_sizes) == 1:
+            out = e8_table16_gemm(
+                x, layer.s7_weight, layer.s7_scales_idx4, layer.s7_alpha_row,
+                t_words_list[0], apply_rht128=self.quant_config.apply_rht128,
+                rht_signs=rht_signs, use_w2a8=use_a8,
+            )
+        elif len(part_sizes) == 2:
+            out = e8_table16_fused2_gemm(
+                x, layer.s7_weight, layer.s7_scales_idx4, layer.s7_alpha_row,
+                part_sizes[0], t_words_list[0], t_words_list[1],
+                apply_rht128=self.quant_config.apply_rht128,
+                rht_signs=rht_signs, use_w2a8=use_a8,
+            )
+        else:
+            outs = []
+            off_n = 0
+            for sz, tw in zip(part_sizes, t_words_list):
+                nt0, nt1 = off_n // 64, (off_n + sz) // 64
+                outs.append(
+                    e8_table16_gemm(
+                        x,
+                        layer.s7_weight[nt0:nt1].contiguous(),
+                        layer.s7_scales_idx4[nt0:nt1].contiguous(),
+                        layer.s7_alpha_row[off_n : off_n + sz].contiguous(),
+                        tw,
+                        apply_rht128=self.quant_config.apply_rht128,
+                        rht_signs=rht_signs,
+                        use_w2a8=use_a8,
+                    )
+                )
+                off_n += sz
+            out = torch.cat(outs, dim=-1)
+        if bias is not None:
+            out = out + bias
+        return out
+
+
+class SubFP4TrellisL14LinearMethod(LinearMethodBase):
+    """
+    Zero-BF16-OOM `trellis_l14` linear method (2-bit L=14 16x8 cyclic 1MAD E4M3 trellis).
+    Loads pre-packed `sm_120a` `[N/64, K/128, 4, 32, 4]` int32 tiles directly onto GPU with zero repacking.
+    """
+
+    def __init__(self, quant_config: "SubFP4Config") -> None:
+        self.quant_config = quant_config
+
+    def create_weights(
+        self,
+        layer: nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs: Any,
+    ) -> None:
+        del input_size, output_size, params_dtype, extra_weight_attrs
+        part_sizes = [int(s) for s in output_partition_sizes]
+        total_out = sum(part_sizes)
+        K = int(input_size_per_partition)
+        if total_out % 64 != 0 or K % 128 != 0:
+            raise ValueError(
+                f"SubFP4 trellis_l14 requires N%64==0 and K%128==0, got ({total_out}, {K})"
+            )
+        layer.s7_output_size = total_out
+        layer.s7_input_size = K
+
+        def _trellis_w_loader(param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: Any = None) -> None:
+            src = loaded_weight.to(dtype=torch.int32)
+            if loaded_shard_id is not None and len(part_sizes) > 1:
+                sid = _resolve_shard_slot(loaded_shard_id, len(part_sizes))
+                off_nt = sum(part_sizes[:sid]) // 64
+                nt = part_sizes[sid] // 64
+                tp_rank, tp_size = _resolve_tp_rank_and_size(layer)
+                if tp_size > 1 and int(src.shape[0]) != nt:
+                    src = src.narrow(0, tp_rank * nt, nt)
+                param.data[off_nt : off_nt + nt].copy_(src)
+                return
+            if tuple(src.shape) != tuple(param.shape):
+                tp_rank, tp_size = _resolve_tp_rank_and_size(layer)
+                if int(src.shape[0]) == int(param.shape[0]) and int(src.shape[1]) != int(param.shape[1]):
+                    kb = int(param.shape[1])
+                    src = src.narrow(1, tp_rank * kb, kb)
+                elif int(src.shape[1]) == int(param.shape[1]) and int(src.shape[0]) != int(param.shape[0]):
+                    nb = int(param.shape[0])
+                    src = src.narrow(0, tp_rank * nb, nb)
+                else:
+                    raise ValueError(
+                        f"trellis_weights shape mismatch: loaded {tuple(src.shape)} vs param {tuple(param.shape)} "
+                        f"(tp_rank={tp_rank}, tp_size={tp_size})"
+                    )
+            param.data.copy_(src)
+
+        def _trellis_alpha_loader(param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: Any = None) -> None:
+            src = loaded_weight.to(dtype=torch.float32).reshape(-1)
+            if loaded_shard_id is not None and len(part_sizes) > 1:
+                sid = _resolve_shard_slot(loaded_shard_id, len(part_sizes))
+                off = sum(part_sizes[:sid])
+                sz = part_sizes[sid]
+                tp_rank, tp_size = _resolve_tp_rank_and_size(layer)
+                if tp_size > 1 and int(src.shape[0]) != sz:
+                    src = src.narrow(0, tp_rank * sz, sz)
+                param.data[off : off + sz].copy_(src)
+                return
+            if int(src.shape[0]) != int(param.shape[0]):
+                tp_rank, tp_size = _resolve_tp_rank_and_size(layer)
+                sz = int(param.shape[0])
+                src = src.narrow(0, tp_rank * sz, sz)
+            param.data.copy_(src)
+
+        tw = nn.Parameter(torch.empty((total_out // 64, K // 128, 4, 32, 4), dtype=torch.int32), requires_grad=False)
+        set_weight_attrs(tw, {"weight_loader": _trellis_w_loader})
+        layer.register_parameter("trellis_weights", tw)
+
+        ta = nn.Parameter(torch.empty((total_out,), dtype=torch.float32), requires_grad=False)
+        set_weight_attrs(ta, {"weight_loader": _trellis_alpha_loader})
+        layer.register_parameter("trellis_alpha_row", ta)
+
+        if self.quant_config.apply_rht128:
+            tr = nn.Parameter(torch.ones((K,), dtype=torch.int8), requires_grad=False)
+            set_weight_attrs(tr, {"weight_loader": _make_linear_rht_signs_loader(layer)})
+            layer.register_parameter("trellis_rht_signs", tr)
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        if hasattr(layer, "s7_trellis_weight"):
+            return
+        w_tr = layer.trellis_weights.data.to(device="cuda", dtype=torch.int32).contiguous()
+        alpha = layer.trellis_alpha_row.data.to(device="cuda", dtype=torch.float32).contiguous()
+        rht_signs = (
+            layer.trellis_rht_signs.data.to(device="cuda", dtype=torch.float32).contiguous()
+            if hasattr(layer, "trellis_rht_signs")
+            else None
+        )
+        for attr in ("trellis_weights", "trellis_alpha_row", "trellis_rht_signs"):
+            if hasattr(layer, attr):
+                delattr(layer, attr)
+
+        layer.register_buffer("s7_trellis_weight", w_tr)
+        layer.register_buffer("s7_alpha_row", alpha)
+        layer.register_buffer("s7_rht_signs", rht_signs)
+
+        global _MIXED_PACK_COUNTER
+        _MIXED_PACK_COUNTER += 1
+        if (_MIXED_PACK_COUNTER % 24) == 0:
+            torch.cuda.empty_cache()
+        _prewarm_mixed_runtime(int(getattr(layer, "s7_input_size", 6656)), use_w2a8=self.quant_config.mixed_v2_w2a8)
+
+    def apply(self, layer: nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
+        out = trellis_l14_gemm(
+            x, layer.s7_trellis_weight, layer.s7_alpha_row,
+            apply_rht128=self.quant_config.apply_rht128,
+            rht_signs=getattr(layer, "s7_rht_signs", None),
+            use_w2a8=self.quant_config.mixed_v2_w2a8,
+        )
+        if bias is not None:
+            out = out + bias
+        return out
+
+
+class SubFP4E8Res24LinearMethod(LinearMethodBase):
+    """
+    Zero-BF16-OOM `e8_res24` linear method (24-bit scaled residual E8: `16b+8b` with shared
+    4-level GS=16 scale and per-row FP32 `beta_row` residual scale).
+    """
+
+    def __init__(self, quant_config: "SubFP4Config") -> None:
+        self.quant_config = quant_config
+
+    def create_weights(
+        self,
+        layer: nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs: Any,
+    ) -> None:
+        del input_size, output_size, params_dtype
+        part_sizes = [int(s) for s in output_partition_sizes]
+        total_out = sum(part_sizes)
+        K = int(input_size_per_partition)
+        if total_out % 64 != 0 or K % 128 != 0:
+            raise ValueError(
+                f"SubFP4 e8_res24 requires N%64==0 and K%128==0, got ({total_out}, {K})"
+            )
+        layer.s7_output_size = total_out
+        layer.s7_input_size = K
+        layer.s7_levels = tuple(self.quant_config.scale4_levels)
+
+        base_loader = extra_weight_attrs.get("weight_loader")
+        u16_loader = (
+            _make_u16_compatible_loader(base_loader)
+            if base_loader is not None
+            else _make_partitioned_2d_fallback_loader(part_sizes, is_u16=True)
+        )
+        std_loader = (
+            base_loader
+            if base_loader is not None
+            else _make_partitioned_2d_fallback_loader(part_sizes, is_u16=False)
+        )
+        common_attrs = {k: v for k, v in extra_weight_attrs.items() if k != "weight_loader" and v is not None}
+
+        e8_codes = nn.Parameter(torch.empty((total_out, K // 8), dtype=torch.uint16), requires_grad=False)
+        set_weight_attrs(e8_codes, {**common_attrs, "output_dim": 0, "input_dim": 1, "weight_loader": u16_loader})
+        layer.register_parameter("e8_codes", e8_codes)
+
+        e8_scales_idx4 = nn.Parameter(torch.empty((total_out, K // 128), dtype=torch.uint16), requires_grad=False)
+        set_weight_attrs(e8_scales_idx4, {**common_attrs, "output_dim": 0, "input_dim": 1, "weight_loader": u16_loader})
+        layer.register_parameter("e8_scales_idx4", e8_scales_idx4)
+
+        e8_res8_codes = nn.Parameter(torch.empty((total_out, K // 8), dtype=torch.uint8), requires_grad=False)
+        set_weight_attrs(e8_res8_codes, {**common_attrs, "output_dim": 0, "input_dim": 1, "weight_loader": std_loader})
+        layer.register_parameter("e8_res8_codes", e8_res8_codes)
+
+        e8_alpha_row = nn.Parameter(torch.empty((total_out,), dtype=torch.float32), requires_grad=False)
+        set_weight_attrs(e8_alpha_row, {**common_attrs, "output_dim": 0, "input_dim": None, "weight_loader": std_loader})
+        layer.register_parameter("e8_alpha_row", e8_alpha_row)
+
+        e8_beta_row = nn.Parameter(torch.empty((total_out,), dtype=torch.float32), requires_grad=False)
+        set_weight_attrs(e8_beta_row, {**common_attrs, "output_dim": 0, "input_dim": None, "weight_loader": std_loader})
+        layer.register_parameter("e8_beta_row", e8_beta_row)
+
+        if self.quant_config.apply_rht128:
+            e8_rht_signs = nn.Parameter(torch.ones((K,), dtype=torch.int8), requires_grad=False)
+            set_weight_attrs(e8_rht_signs, {"weight_loader": _make_linear_rht_signs_loader(layer)})
+            layer.register_parameter("e8_rht_signs", e8_rht_signs)
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        if hasattr(layer, "s7_weight"):
+            return
+        levels = tuple(getattr(layer, "s7_levels", self.quant_config.scale4_levels))
+        packed = pack_e8_res24_sm120(
+            layer.e8_codes.data,
+            layer.e8_scales_idx4.data,
+            layer.e8_res8_codes.data,
+            layer.e8_alpha_row.data,
+            layer.e8_beta_row.data,
+            levels=levels,
+        )
+        rht_signs = (
+            layer.e8_rht_signs.data.to(device=packed["weight"].device, dtype=torch.float32).contiguous()
+            if hasattr(layer, "e8_rht_signs")
+            else None
+        )
+        for attr in ("e8_codes", "e8_scales_idx4", "e8_res8_codes", "e8_alpha_row", "e8_beta_row", "e8_rht_signs"):
+            if hasattr(layer, attr):
+                delattr(layer, attr)
+
+        layer.register_buffer("s7_weight", packed["weight"])
+        layer.register_buffer("s7_scales_idx4", packed["scales_idx4"])
+        layer.register_buffer("s7_res8_weight", packed["res8_weight"])
+        layer.register_buffer("s7_alpha_row", packed["alpha_row"])
+        layer.register_buffer("s7_beta_row", packed["beta_row"])
+        layer.register_buffer("s7_rht_signs", rht_signs)
+        layer.s7_levels = levels
+
+        global _MIXED_PACK_COUNTER
+        _MIXED_PACK_COUNTER += 1
+        if (_MIXED_PACK_COUNTER % 24) == 0:
+            torch.cuda.empty_cache()
+        _prewarm_mixed_runtime(int(getattr(layer, "s7_input_size", 6656)), use_w2a8=self.quant_config.mixed_v2_w2a8)
+
+    def apply(self, layer: nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
+        out = e8_res24_gemm(
+            x,
+            layer.s7_weight,
+            layer.s7_scales_idx4,
+            layer.s7_res8_weight,
+            layer.s7_alpha_row,
+            layer.s7_beta_row,
+            levels=layer.s7_levels,
+            apply_rht128=self.quant_config.apply_rht128,
+            rht_signs=getattr(layer, "s7_rht_signs", None),
+            use_w2a8=self.quant_config.mixed_v2_w2a8,
+        )
+        if bias is not None:
+            out = out + bias
+        return out
+
+
+class SubFP4MixedQKVLinearMethod(LinearMethodBase):
+    """
+    Fused `QKVParallelLinear` for `muse_mixed_v2` checkpoints:
+      - `Q`: `e8_table16` (sliding-window layers) OR `e8_res24` (global layers)
+      - `K/V`: `q8_0` (`GS=32` INT8 + FP16 scales)
+    Dispatches `Q` and `K/V` cleanly per sub-projection without full-matrix BF16 staging.
+    """
+
+    def __init__(self, quant_config: "SubFP4Config", q_codec: str = "e8_table16") -> None:
+        if q_codec not in ("e8_table16", "e8_res24"):
+            raise ValueError(f"Unsupported mixed QKV q_codec={q_codec!r}; expected 'e8_table16' or 'e8_res24'")
+        self.quant_config = quant_config
+        self.q_codec = q_codec
+
+    def create_weights(
+        self,
+        layer: nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs: Any,
+    ) -> None:
+        del input_size, output_size, params_dtype, extra_weight_attrs
+        if len(output_partition_sizes) != 3:
+            raise ValueError(f"Expected [q, k, v] partitions, got {output_partition_sizes}")
+        q_size, k_size, v_size = [int(s) for s in output_partition_sizes]
+        kv_total = k_size + v_size
+        K = int(input_size_per_partition)
+        if q_size % 64 != 0 or K % 128 != 0:
+            raise ValueError(f"SubFP4 Mixed QKV requires q_size%64==0 & K%128==0, got ({q_size}, {K})")
+        layer.s7_q_size = q_size
+        layer.s7_k_size = k_size
+        layer.s7_v_size = v_size
+        layer.s7_input_size = K
+        layer.s7_q_codec = self.q_codec
+        layer.s7_levels = tuple(self.quant_config.scale4_levels)
+
+        def _q_only_loader(is_u16: bool = False):
+            def _ld(param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: Any = None) -> None:
+                if loaded_shard_id is not None and str(loaded_shard_id) != "q":
+                    return
+                src = loaded_weight
+                if is_u16 and param.dtype == torch.uint16 and src.dtype == torch.int16:
+                    src = src.view(torch.uint16)
+                tp_rank, tp_size = _resolve_tp_rank_and_size(layer)
+                if tp_size > 1 and int(src.shape[0]) != int(param.shape[0]):
+                    src = src.narrow(0, tp_rank * int(param.shape[0]), int(param.shape[0]))
+                param.data.copy_(src.to(dtype=param.dtype))
+
+            return _ld
+
+        def _q_table_loader(param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: Any = None) -> None:
+            if loaded_shard_id is not None and str(loaded_shard_id) != "q":
+                return
+            param.data.copy_(loaded_weight.to(dtype=torch.uint8).reshape(4, 4))
+
+        def _kv_q8_loader(param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: Any = None) -> None:
+            sid = str(loaded_shard_id) if loaded_shard_id is not None else ""
+            if sid not in ("k", "v"):
+                raise ValueError(f"Unexpected shard_id={loaded_shard_id!r} for qkv_proj q8_0 K/V weight")
+            src = loaded_weight
+            part_n = k_size if sid == "k" else v_size
+            tp_rank, tp_size = _resolve_tp_rank_and_size(layer)
+            if tp_size > 1 and int(src.shape[0]) != part_n:
+                kv_rank = tp_rank // max(1, tp_size // max(1, int(src.shape[0]) // part_n))
+                src = src.narrow(0, kv_rank * part_n, part_n)
+            off = 0 if sid == "k" else k_size
+            param.data[off : off + part_n].copy_(src.to(dtype=param.dtype))
+
+        e8_codes = nn.Parameter(torch.empty((q_size, K // 8), dtype=torch.uint16), requires_grad=False)
+        set_weight_attrs(e8_codes, {"weight_loader": _q_only_loader(is_u16=True)})
+        layer.register_parameter("e8_codes", e8_codes)
+
+        e8_scales_idx4 = nn.Parameter(torch.empty((q_size, K // 128), dtype=torch.uint16), requires_grad=False)
+        set_weight_attrs(e8_scales_idx4, {"weight_loader": _q_only_loader(is_u16=True)})
+        layer.register_parameter("e8_scales_idx4", e8_scales_idx4)
+
+        e8_alpha_row = nn.Parameter(torch.empty((q_size,), dtype=torch.float32), requires_grad=False)
+        set_weight_attrs(e8_alpha_row, {"weight_loader": _q_only_loader(is_u16=False)})
+        layer.register_parameter("e8_alpha_row", e8_alpha_row)
+
+        if self.q_codec == "e8_table16":
+            e8_table16 = nn.Parameter(torch.zeros((4, 4), dtype=torch.uint8), requires_grad=False)
+            set_weight_attrs(e8_table16, {"weight_loader": _q_table_loader})
+            layer.register_parameter("e8_table16", e8_table16)
+        else:
+            e8_res8_codes = nn.Parameter(torch.empty((q_size, K // 8), dtype=torch.uint8), requires_grad=False)
+            set_weight_attrs(e8_res8_codes, {"weight_loader": _q_only_loader(is_u16=False)})
+            layer.register_parameter("e8_res8_codes", e8_res8_codes)
+
+            e8_beta_row = nn.Parameter(torch.empty((q_size,), dtype=torch.float32), requires_grad=False)
+            set_weight_attrs(e8_beta_row, {"weight_loader": _q_only_loader(is_u16=False)})
+            layer.register_parameter("e8_beta_row", e8_beta_row)
+
+        if self.quant_config.apply_rht128:
+            e8_rht_signs = nn.Parameter(torch.ones((K,), dtype=torch.int8), requires_grad=False)
+            set_weight_attrs(e8_rht_signs, {"weight_loader": _make_linear_rht_signs_loader(layer)})
+            layer.register_parameter("e8_rht_signs", e8_rht_signs)
+
+        q8_w = nn.Parameter(torch.empty((kv_total, K), dtype=torch.int8), requires_grad=False)
+        set_weight_attrs(q8_w, {"weight_loader": _kv_q8_loader})
+        layer.register_parameter("q8_weight", q8_w)
+
+        q8_s = nn.Parameter(torch.empty((kv_total, K // 32), dtype=torch.float16), requires_grad=False)
+        set_weight_attrs(q8_s, {"weight_loader": _kv_q8_loader})
+        layer.register_parameter("q8_scales", q8_s)
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        if hasattr(layer, "s7_q_weight"):
+            return
+        q_codec = str(getattr(layer, "s7_q_codec", self.q_codec))
+        if q_codec == "e8_table16":
+            t_words = pack_t4x4_e4m3_to_u32(layer.e8_table16.data.detach().cpu())
+            packed = pack_e8_table16_sm120(
+                layer.e8_codes.data, layer.e8_scales_idx4.data, layer.e8_alpha_row.data, layer.e8_table16.data
+            )
+            layer.s7_q_t_words = t_words
+        else:
+            levels = tuple(getattr(layer, "s7_levels", self.quant_config.scale4_levels))
+            packed = pack_e8_res24_sm120(
+                layer.e8_codes.data,
+                layer.e8_scales_idx4.data,
+                layer.e8_res8_codes.data,
+                layer.e8_alpha_row.data,
+                layer.e8_beta_row.data,
+                levels=levels,
+            )
+            layer.s7_levels = levels
+
+        dev = packed["weight"].device
+        rht_signs = (
+            layer.e8_rht_signs.data.to(device=dev, dtype=torch.float32).contiguous()
+            if hasattr(layer, "e8_rht_signs")
+            else None
+        )
+        kv_w = layer.q8_weight.data.to(device=dev, dtype=torch.int8).contiguous()
+        kv_s = layer.q8_scales.data.to(device=dev, dtype=torch.float16).contiguous()
+
+        for attr in (
+            "e8_codes",
+            "e8_scales_idx4",
+            "e8_alpha_row",
+            "e8_table16",
+            "e8_res8_codes",
+            "e8_beta_row",
+            "e8_rht_signs",
+            "q8_weight",
+            "q8_scales",
+        ):
+            if hasattr(layer, attr):
+                delattr(layer, attr)
+
+        layer.register_buffer("s7_q_weight", packed["weight"])
+        layer.register_buffer("s7_q_scales_idx4", packed["scales_idx4"])
+        layer.register_buffer("s7_q_alpha_row", packed["alpha_row"])
+        if q_codec == "e8_res24":
+            layer.register_buffer("s7_q_res8_weight", packed["res8_weight"])
+            layer.register_buffer("s7_q_beta_row", packed["beta_row"])
+        layer.register_buffer("s7_q_rht_signs", rht_signs)
+        layer.register_buffer("s7_kv_q8_weight", kv_w)
+        layer.register_buffer("s7_kv_q8_scales", kv_s)
+
+        global _MIXED_PACK_COUNTER
+        _MIXED_PACK_COUNTER += 1
+        if (_MIXED_PACK_COUNTER % 24) == 0:
+            torch.cuda.empty_cache()
+        _prewarm_mixed_runtime(int(getattr(layer, "s7_input_size", 6656)), use_w2a8=self.quant_config.mixed_v2_w2a8)
+
+    def apply(self, layer: nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
+        use_a8 = self.quant_config.mixed_v2_w2a8
+        if layer.s7_q_codec == "e8_table16":
+            y_q = e8_table16_gemm(
+                x,
+                layer.s7_q_weight,
+                layer.s7_q_scales_idx4,
+                layer.s7_q_alpha_row,
+                layer.s7_q_t_words,
+                apply_rht128=self.quant_config.apply_rht128,
+                rht_signs=getattr(layer, "s7_q_rht_signs", None),
+                use_w2a8=use_a8,
+            )
+        else:
+            y_q = e8_res24_gemm(
+                x,
+                layer.s7_q_weight,
+                layer.s7_q_scales_idx4,
+                layer.s7_q_res8_weight,
+                layer.s7_q_alpha_row,
+                layer.s7_q_beta_row,
+                levels=layer.s7_levels,
+                apply_rht128=self.quant_config.apply_rht128,
+                rht_signs=getattr(layer, "s7_q_rht_signs", None),
+                use_w2a8=use_a8,
+            )
+        y_kv = q8_0_linear(x, layer.s7_kv_q8_weight, layer.s7_kv_q8_scales)
+        out = torch.cat((y_q, y_kv), dim=-1)
+        if bias is not None:
+            out = out + bias
+        return out
+
+
+class SubFP4E8HotNVFP4R64LMHeadMethod(UnquantizedEmbeddingMethod):
+    """
+    Compact `e8_hot_nvfp4_r64` `lm_head` method (`461.45 MB` on `202,048 x 6,656`,
+    zero BF16 cold-start allocation spike):
+      - `V - n_hot` cold rows: `E8-16b GS=16` (`uint16` codes + `uint8` UE4M3 scales + `f32` alpha + `RHT_128`)
+      - `n_hot` hot rows: `NVFP4 GS=16` (`uint8` nibbles + `uint8` UE4M3 scales + `f32` alpha)
+      - Rank-`r` BF16 residual: `(lr_A @ (lr_B @ x))`
+    """
+
+    def __init__(self, quant_config: "SubFP4Config") -> None:
+        super().__init__()
+        self.quant_config = quant_config
+
+    def create_weights(
+        self,
+        layer: nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs: Any,
+    ) -> None:
+        del input_size, params_dtype, extra_weight_attrs
+        V_part = sum(int(s) for s in output_partition_sizes)
+        V_total = int(output_size) if int(output_size) > 0 else V_part
+        V_org = int(getattr(layer, "org_vocab_size", V_total) or V_total)
+        K = int(input_size_per_partition)
+        n_hot = int(self.quant_config.lm_head_n_hot)
+        rank = int(self.quant_config.lm_head_rank)
+        if K % 128 != 0:
+            raise ValueError(f"e8_hot_nvfp4_r64 lm_head requires K%128==0, got K={K}")
+        if not (0 < n_hot < V_org):
+            raise ValueError(f"e8_hot_nvfp4_r64 lm_head requires 0 < n_hot < V_org, got n_hot={n_hot}, V_org={V_org}")
+        n_cold = V_org - n_hot
+
+        # 2-byte dummy weight guarantees 0 MB BF16 allocation at model construction!
+        w_dummy = nn.Parameter(torch.empty((1, 1), dtype=torch.bfloat16), requires_grad=False)
+        set_weight_attrs(w_dummy, {"weight_loader": lambda param, loaded_weight, *a, **kw: None})
+        layer.register_parameter("weight", w_dummy)
+
+        layer.s7_lm_V_part = V_part
+        layer.s7_lm_V_org = V_org
+        layer.s7_lm_K = K
+        layer.s7_lm_n_hot = n_hot
+        layer.s7_lm_n_cold = n_cold
+
+        def _direct_loader(is_u16: bool = False):
+            def _ld(param: nn.Parameter, loaded_weight: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+                del args, kwargs
+                src = loaded_weight
+                if is_u16 and param.dtype == torch.uint16 and src.dtype == torch.int16:
+                    src = src.view(torch.uint16)
+                param.data.copy_(src.to(dtype=param.dtype))
+
+            return _ld
+
+        def _lr_a_loader(param: nn.Parameter, loaded_weight: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+            del args, kwargs
+            tp_rank, tp_size = _resolve_tp_rank_and_size(layer)
+            src = loaded_weight.to(dtype=param.dtype)
+            if tp_size > 1 and int(src.shape[0]) != int(param.shape[0]):
+                start = tp_rank * V_part
+                end = min(int(src.shape[0]), start + V_part)
+                param.data.zero_()
+                if end > start:
+                    param.data[: end - start].copy_(src[start:end])
+            elif int(src.shape[0]) < int(param.shape[0]):
+                param.data.zero_()
+                param.data[: int(src.shape[0])].copy_(src)
+            else:
+                param.data.copy_(src[: int(param.shape[0])])
+
+        hot_ids = nn.Parameter(torch.empty((n_hot,), dtype=torch.int32), requires_grad=False)
+        set_weight_attrs(hot_ids, {"weight_loader": _direct_loader(is_u16=False)})
+        layer.register_parameter("hot_row_ids", hot_ids)
+
+        hot_qp = nn.Parameter(torch.empty((n_hot, K // 2), dtype=torch.uint8), requires_grad=False)
+        set_weight_attrs(hot_qp, {"weight_loader": _direct_loader(is_u16=False)})
+        layer.register_parameter("hot_nvfp4_q_packed", hot_qp)
+
+        hot_sc = nn.Parameter(torch.empty((n_hot, K // 16), dtype=torch.uint8), requires_grad=False)
+        set_weight_attrs(hot_sc, {"weight_loader": _direct_loader(is_u16=False)})
+        layer.register_parameter("hot_nvfp4_scales", hot_sc)
+
+        hot_al = nn.Parameter(torch.empty((n_hot,), dtype=torch.float32), requires_grad=False)
+        set_weight_attrs(hot_al, {"weight_loader": _direct_loader(is_u16=False)})
+        layer.register_parameter("hot_nvfp4_alpha", hot_al)
+
+        cold_c = nn.Parameter(torch.empty((n_cold, K // 8), dtype=torch.uint16), requires_grad=False)
+        set_weight_attrs(cold_c, {"weight_loader": _direct_loader(is_u16=True)})
+        layer.register_parameter("cold_e8_codes", cold_c)
+
+        cold_s = nn.Parameter(torch.empty((n_cold, K // 16), dtype=torch.uint8), requires_grad=False)
+        set_weight_attrs(cold_s, {"weight_loader": _direct_loader(is_u16=False)})
+        layer.register_parameter("cold_e8_scales", cold_s)
+
+        cold_a = nn.Parameter(torch.empty((n_cold,), dtype=torch.float32), requires_grad=False)
+        set_weight_attrs(cold_a, {"weight_loader": _direct_loader(is_u16=False)})
+        layer.register_parameter("cold_e8_alpha", cold_a)
+
+        cold_r = nn.Parameter(torch.ones((K,), dtype=torch.int8), requires_grad=False)
+        set_weight_attrs(cold_r, {"weight_loader": _direct_loader(is_u16=False)})
+        layer.register_parameter("cold_rht_signs", cold_r)
+
+        lr_A = nn.Parameter(torch.empty((V_part, rank), dtype=torch.bfloat16), requires_grad=False)
+        set_weight_attrs(lr_A, {"weight_loader": _lr_a_loader})
+        layer.register_parameter("lr_A", lr_A)
+
+        lr_B = nn.Parameter(torch.empty((rank, K), dtype=torch.bfloat16), requires_grad=False)
+        set_weight_attrs(lr_B, {"weight_loader": _direct_loader(is_u16=False)})
+        layer.register_parameter("lr_B", lr_B)
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        if hasattr(layer, "s7_lm_cold_codes"):
+            return
+        tp_rank, tp_size = _resolve_tp_rank_and_size(layer)
+        V_org = int(layer.s7_lm_V_org)
+        V_part = int(layer.s7_lm_V_part)
+
+        hot_ids_all = layer.hot_row_ids.data.to(device="cpu", dtype=torch.int32).contiguous()
+        cold_ids_all = compute_cold_row_ids(hot_ids_all, V_org)
+
+        if tp_size > 1:
+            v0 = tp_rank * V_part
+            v1 = v0 + V_part
+            h_mask = (hot_ids_all >= v0) & (hot_ids_all < v1)
+            c_mask = (cold_ids_all >= v0) & (cold_ids_all < v1)
+            hot_ids = (hot_ids_all[h_mask] - v0).to(device="cuda", dtype=torch.int32).contiguous()
+            cold_ids = (cold_ids_all[c_mask] - v0).to(device="cuda", dtype=torch.int32).contiguous()
+            hot_qp = layer.hot_nvfp4_q_packed.data[h_mask.to(layer.hot_nvfp4_q_packed.device)].to(device="cuda", dtype=torch.uint8).contiguous()
+            hot_sc = layer.hot_nvfp4_scales.data[h_mask.to(layer.hot_nvfp4_scales.device)].to(device="cuda", dtype=torch.uint8).contiguous()
+            hot_al = layer.hot_nvfp4_alpha.data[h_mask.to(layer.hot_nvfp4_alpha.device)].to(device="cuda", dtype=torch.float32).contiguous()
+            cold_c = layer.cold_e8_codes.data[c_mask.to(layer.cold_e8_codes.device)].to(device="cuda", dtype=torch.uint16).contiguous()
+            cold_s = layer.cold_e8_scales.data[c_mask.to(layer.cold_e8_scales.device)].to(device="cuda", dtype=torch.uint8).contiguous()
+            cold_a = layer.cold_e8_alpha.data[c_mask.to(layer.cold_e8_alpha.device)].to(device="cuda", dtype=torch.float32).contiguous()
+        else:
+            hot_ids = hot_ids_all.to(device="cuda", dtype=torch.int32).contiguous()
+            cold_ids = cold_ids_all.to(device="cuda", dtype=torch.int32).contiguous()
+            hot_qp = layer.hot_nvfp4_q_packed.data.to(device="cuda", dtype=torch.uint8).contiguous()
+            hot_sc = layer.hot_nvfp4_scales.data.to(device="cuda", dtype=torch.uint8).contiguous()
+            hot_al = layer.hot_nvfp4_alpha.data.to(device="cuda", dtype=torch.float32).contiguous()
+            cold_c = layer.cold_e8_codes.data.to(device="cuda", dtype=torch.uint16).contiguous()
+            cold_s = layer.cold_e8_scales.data.to(device="cuda", dtype=torch.uint8).contiguous()
+            cold_a = layer.cold_e8_alpha.data.to(device="cuda", dtype=torch.float32).contiguous()
+
+        cold_r = layer.cold_rht_signs.data.to(device="cuda", dtype=torch.float32).contiguous()
+        lr_A = layer.lr_A.data.to(device="cuda", dtype=torch.bfloat16).contiguous()
+        lr_B = layer.lr_B.data.to(device="cuda", dtype=torch.bfloat16).contiguous()
+
+        for attr in (
+            "weight",
+            "hot_row_ids",
+            "hot_nvfp4_q_packed",
+            "hot_nvfp4_scales",
+            "hot_nvfp4_alpha",
+            "cold_e8_codes",
+            "cold_e8_scales",
+            "cold_e8_alpha",
+            "cold_rht_signs",
+            "lr_A",
+            "lr_B",
+        ):
+            if hasattr(layer, attr):
+                delattr(layer, attr)
+        layer.register_parameter("weight", None)
+
+        layer.register_buffer("s7_lm_hot_ids", hot_ids)
+        layer.register_buffer("s7_lm_cold_ids", cold_ids)
+        layer.register_buffer("s7_lm_hot_qp", hot_qp)
+        layer.register_buffer("s7_lm_hot_sc", hot_sc)
+        layer.register_buffer("s7_lm_hot_alpha", hot_al)
+        layer.register_buffer("s7_lm_cold_codes", cold_c)
+        layer.register_buffer("s7_lm_cold_scales", cold_s)
+        layer.register_buffer("s7_lm_cold_alpha", cold_a)
+        layer.register_buffer("s7_lm_cold_rht", cold_r)
+        layer.register_buffer("s7_lm_lr_A", lr_A)
+        layer.register_buffer("s7_lm_lr_B", lr_B)
+
+        # Pre-warm compact lm_head CUDA-Graph scratch buffers before capture
+        rt = SubFP4MixedRuntime.get()
+        K = int(layer.s7_lm_K)
+        rt.ensure_f16_scratch("head_x_f16", 16, K)
+        rt.ensure_f16_scratch("head_x_rot_f16", 16, K)
+
+        tot_b = sum(
+            t.nbytes
+            for t in (hot_ids, hot_qp, hot_sc, hot_al, cold_c, cold_s, cold_a, cold_r, lr_A, lr_B)
+        )
+        print(
+            f"[subfp4 e8_hot_nvfp4_r64 lm_head] Ready ({tot_b / 1e6:.2f} MB GPU, 0 MB BF16 staging spike) "
+            f"| cold_e8={int(cold_ids.numel())} + hot_nvfp4={int(hot_ids.numel())} | K={K} | rank={int(lr_B.shape[0])}",
+            flush=True,
+        )
+
+    def apply(self, layer: nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
+        V_active = int(layer.s7_lm_hot_ids.shape[0]) + int(layer.s7_lm_cold_ids.shape[0])
+        V_part = int(layer.s7_lm_V_part)
+        lr_A = layer.s7_lm_lr_A[:V_active] if int(layer.s7_lm_lr_A.shape[0]) > V_active else layer.s7_lm_lr_A
+        out = e8_hot_nvfp4_r64_lm_head(
+            x,
+            layer.s7_lm_hot_ids,
+            layer.s7_lm_cold_ids,
+            layer.s7_lm_hot_qp,
+            layer.s7_lm_hot_sc,
+            layer.s7_lm_hot_alpha,
+            layer.s7_lm_cold_codes,
+            layer.s7_lm_cold_scales,
+            layer.s7_lm_cold_alpha,
+            layer.s7_lm_cold_rht,
+            lr_A,
+            layer.s7_lm_lr_B,
+        )
+        if V_part > V_active:
+            out = F.pad(out, (0, V_part - V_active))
+        if bias is not None:
+            out = out + bias
+        return out
+
+
+# =============================================================================
 # 4. QuantizationConfig (`--quantization subfp4` / `subfp4_e8` / `subfp4_muse_v5`)
 # =============================================================================
 @register_quantization_config("subfp4")
 class SubFP4Config(QuantizationConfig):
-    """vLLM QuantizationConfig for SubFP4 v0.6.0 (`packed_e8_v1`, `packed_e8_scale4_v5`, & `dynamic`)."""
+    """vLLM QuantizationConfig for SubFP4 (`packed_e8_v1`, `packed_e8_scale4_v5`, `muse_mixed_v2`, & `dynamic`)."""
 
     def __init__(
         self,
@@ -3041,24 +3975,33 @@ class SubFP4Config(QuantizationConfig):
         q8_0_modules: Optional[Sequence[str]] = None,
         lm_head_format: Optional[str] = None,
         lm_head_rank: int = 64,
+        lm_head_n_hot: int = 8192,
         lm_head_per_row_alpha: bool = True,
+        default_linear_codec: str = "e8_table16",
+        codec_layers: Optional[Dict[str, Dict[str, Sequence[int]]]] = None,
+        layer_codecs: Optional[Dict[str, str]] = None,
     ) -> None:
         super().__init__()
-        if format not in ("dynamic", "packed_e8_v1", "packed_e8_scale4_v5"):
+        if format not in ("dynamic", "packed_e8_v1", "packed_e8_scale4_v5", "muse_mixed_v2"):
             raise ValueError(
-                f"SubFP4Config format must be 'dynamic', 'packed_e8_v1', or 'packed_e8_scale4_v5', got {format}"
+                "SubFP4Config format must be 'dynamic', 'packed_e8_v1', 'packed_e8_scale4_v5', "
+                f"or 'muse_mixed_v2', got {format}"
             )
         if format == "packed_e8_scale4_v5" and mode in ("bifp4", "e8"):
             mode = "e8_scale4"
-        if mode not in ("bifp4", "trifp4", "e8", "e8_scale4"):
-            raise ValueError(f"SubFP4Config mode must be 'bifp4', 'trifp4', 'e8', or 'e8_scale4', got {mode}")
+        if format == "muse_mixed_v2" and mode in ("bifp4", "e8"):
+            mode = "mixed_v2"
+        if mode not in ("bifp4", "trifp4", "e8", "e8_scale4", "mixed_v2"):
+            raise ValueError(
+                f"SubFP4Config mode must be 'bifp4', 'trifp4', 'e8', 'e8_scale4', or 'mixed_v2', got {mode}"
+            )
         if format == "packed_e8_v1" and mode != "e8":
             raise ValueError(f"SubFP4Config format='packed_e8_v1' requires mode='e8', got mode={mode}")
         if act_bits not in (4, 8, 16):
             raise ValueError(f"SubFP4Config act_bits must be 4, 8, or 16, got {act_bits}")
         if moe_act_bits is not None and moe_act_bits not in (4, 8, 16):
             raise ValueError(f"SubFP4Config moe_act_bits must be 4, 8, or 16, got {moe_act_bits}")
-        if mode in ("e8", "e8_scale4"):
+        if mode in ("e8", "e8_scale4", "mixed_v2"):
             if group_size not in (16, 128):
                 raise ValueError(f"SubFP4Config mode={mode!r} requires group_size in (16, 128), got {group_size}")
         elif group_size != 128:
@@ -3067,6 +4010,7 @@ class SubFP4Config(QuantizationConfig):
         self.mode = mode
         self.format = format
         self.is_muse_v5: bool = (format == "packed_e8_scale4_v5") or (mode == "e8_scale4")
+        self.is_mixed_v2: bool = (format == "muse_mixed_v2") or (mode == "mixed_v2")
         self.codebook = str(codebook)
         self.scale_dtype = str(scale_dtype).lower()
         self.act_bits = act_bits
@@ -3093,24 +4037,53 @@ class SubFP4Config(QuantizationConfig):
         self.q8_0_modules: Tuple[str, ...] = tuple(
             q8_0_modules if q8_0_modules is not None else ("self_attn.k_proj", "self_attn.v_proj")
         )
-        self.lm_head_format: Optional[str] = (
-            str(lm_head_format) if lm_head_format is not None else ("nvfp4_gs16_r64_archead" if self.is_muse_v5 else None)
-        )
+        if lm_head_format is not None:
+            self.lm_head_format: Optional[str] = str(lm_head_format)
+        elif self.is_mixed_v2:
+            self.lm_head_format = "e8_hot_nvfp4_r64"
+        elif self.is_muse_v5:
+            self.lm_head_format = "nvfp4_gs16_r64_archead"
+        else:
+            self.lm_head_format = None
         self.lm_head_rank: int = int(lm_head_rank)
+        self.lm_head_n_hot: int = int(lm_head_n_hot)
         self.lm_head_per_row_alpha: bool = bool(lm_head_per_row_alpha)
+        self.default_linear_codec: str = str(default_linear_codec or "e8_table16").lower()
+
+        norm_codec_layers: Dict[str, Dict[str, frozenset[int]]] = {}
+        if isinstance(codec_layers, dict):
+            for c_name, sp_map in codec_layers.items():
+                if not isinstance(sp_map, dict):
+                    continue
+                c_low = str(c_name).lower()
+                norm_codec_layers[c_low] = {
+                    str(sp): frozenset(int(li) for li in (idxs or ()))
+                    for sp, idxs in sp_map.items()
+                }
+        self.codec_layers: Dict[str, Dict[str, frozenset[int]]] = norm_codec_layers
+        self.layer_codecs: Dict[str, str] = (
+            {str(k): str(v).lower() for k, v in layer_codecs.items()}
+            if isinstance(layer_codecs, dict)
+            else {}
+        )
+
+        is_muse_compact = self.is_muse_v5 or self.is_mixed_v2
         default_ignored = (
             ["embed_tokens", "vision_tower", "vision_adapter", "vision_projection"]
-            if self.is_muse_v5
+            if is_muse_compact
             else ["lm_head", "embed_tokens"]
         )
         self.ignored_layers = list(ignored_layers if ignored_layers is not None else default_ignored)
         self.e8_w2a16 = _env_flag(("SUBFP4_E8_W2A16",), default=False)
         self.e8_w2a8 = (not self.e8_w2a16) and _env_flag(("SUBFP4_E8_W2A8",), default=False)
         self.muse_v5_w2a8 = _env_flag(("MUSE_V5_W2A8", "SUBFP4_E8_W2A8"), default=False)
-        self.direct_cpu_embed = _env_flag(
-            ("SUBFP4_CPU_EMBED", "MUSE_V5_DIRECT_CPU_EMBED"), default=self.is_muse_v5
+        self.mixed_v2_w2a8 = (not _env_flag(("SUBFP4_MIXED_W2A16", "SUBFP4_E8_W2A16"), default=False)) and _env_flag(
+            ("SUBFP4_MIXED_W2A8", "SUBFP4_E8_W2A8"), default=False
         )
-        self.cpu_embed = _env_flag(("SUBFP4_CPU_EMBED", "GOSS_5090_CPU_EMBED"), default=self.is_muse_v5)
+        self.direct_cpu_embed = _env_flag(
+            ("SUBFP4_CPU_EMBED", "MUSE_V5_DIRECT_CPU_EMBED"), default=is_muse_compact
+        )
+        self.cpu_embed = _env_flag(("SUBFP4_CPU_EMBED", "GOSS_5090_CPU_EMBED"), default=is_muse_compact)
         self.fp8_spine = _env_flag(("SUBFP4_FP8_SPINE", "GOSS_5090_FP8_SPINE"), default=False)
         self.fp8_lm_head = _env_flag(("SUBFP4_FP8_LM_HEAD", "GOSS_5090_FP8_LM_HEAD"), default=self.fp8_spine)
         self.fp8_embed = (not self.cpu_embed) and _env_flag(
@@ -3122,8 +4095,47 @@ class SubFP4Config(QuantizationConfig):
             _patch_glm5next_mtp_config_override()
             _patch_gpu_model_runner_hygiene()
             _ensure_loaded_model_patches()
-            if self.is_muse_v5:
+            if is_muse_compact:
                 _patch_muse_glimmer_packed_e8_loader(only_if_loaded=False)
+
+    def resolve_mixed_linear_codec(self, prefix: str, subproj_override: Optional[str] = None) -> str:
+        """Resolve per-projection codec (`e8_table16`, `trellis_l14`, `e8_res24`, `q8_0`) for `muse_mixed_v2`."""
+        layer_idx = _extract_layer_idx_from_prefix(prefix)
+        subproj = subproj_override
+        if subproj is None:
+            m = re.search(r"(?:^|\.)layers\.\d+\.(.+)$", prefix)
+            subproj = m.group(1) if m is not None else prefix
+        if subproj == "self_attn.output_gate_proj":
+            subproj = "self_attn.gate_proj"
+
+        # 1. Explicit per-key override (`layer_codecs`)
+        if self.layer_codecs:
+            candidates = [prefix]
+            if layer_idx is not None:
+                candidates.extend([
+                    f"layers.{layer_idx}.{subproj}",
+                    f"model.layers.{layer_idx}.{subproj}",
+                    f"model.language_model.layers.{layer_idx}.{subproj}",
+                ])
+            for cand in candidates:
+                if cand in self.layer_codecs:
+                    return self.layer_codecs[cand]
+
+        # 2. Compact per-codec manifest (`codec_layers`)
+        subproj_candidates = [subproj]
+        if subproj == "mlp.gate_up_proj":
+            subproj_candidates.extend(["mlp.gate_proj", "mlp.up_proj"])
+        if layer_idx is not None:
+            for c_name, sp_map in self.codec_layers.items():
+                for sp in subproj_candidates:
+                    if layer_idx in sp_map.get(sp, ()):
+                        return c_name
+
+        # 3. Q8_0 modules fallback
+        if any(subproj == m or subproj.endswith(m) for m in self.q8_0_modules):
+            return "q8_0"
+
+        return self.default_linear_codec
 
     def _is_gpt_oss(self) -> bool:
         return (self.gpt_oss_padding is not None) or _is_current_model_gpt_oss()
@@ -3201,23 +4213,27 @@ class SubFP4Config(QuantizationConfig):
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> "SubFP4Config":
         fmt = str(config.get("format", "dynamic")).lower()
-        if fmt == "packed_e8_scale4_v5":
+        if fmt == "muse_mixed_v2":
+            default_mode = "mixed_v2"
+        elif fmt == "packed_e8_scale4_v5":
             default_mode = "e8_scale4"
         elif fmt == "packed_e8_v1":
             default_mode = "e8"
         else:
             default_mode = "bifp4"
         mode = str(config.get("mode", default_mode)).lower()
-        if fmt == "packed_e8_scale4_v5":
+        if fmt == "muse_mixed_v2":
+            mode = "mixed_v2"
+        elif fmt == "packed_e8_scale4_v5":
             mode = "e8_scale4"
         elif "weight_bits" in config and "mode" not in config and fmt != "packed_e8_v1":
             wb = float(config["weight_bits"])
             mode = "bifp4" if wb <= 1.25 else ("trifp4" if wb <= 1.75 else "e8")
-        act_bits = int(config.get("act_bits", 16 if mode == "e8_scale4" else (4 if mode == "e8" else 8)))
+        act_bits = int(config.get("act_bits", 16 if mode in ("e8_scale4", "mixed_v2") else (4 if mode == "e8" else 8)))
         moe_act_bits = int(config["moe_act_bits"]) if config.get("moe_act_bits") is not None else None
         moe_clamp_limit = float(config["moe_clamp_limit"]) if config.get("moe_clamp_limit") is not None else None
-        group_size = int(config.get("group_size", 16 if fmt == "packed_e8_scale4_v5" else 128))
-        apply_rht128 = bool(config.get("apply_rht128", fmt in ("packed_e8_v1", "packed_e8_scale4_v5")))
+        group_size = int(config.get("group_size", 16 if fmt in ("packed_e8_scale4_v5", "muse_mixed_v2") else 128))
+        apply_rht128 = bool(config.get("apply_rht128", fmt in ("packed_e8_v1", "packed_e8_scale4_v5", "muse_mixed_v2")))
         codebook = str(config.get("codebook", "E8-E2M1-1KB-RM13"))
         scale_dtype = str(config.get("scale_dtype", "ue4m3"))
         quantize_linear = bool(config.get("quantize_linear", True))
@@ -3233,10 +4249,14 @@ class SubFP4Config(QuantizationConfig):
         q8_0_modules = config.get("q8_0_modules")
         lm_head_format = config.get("lm_head_format")
         lm_head_rank = int(config.get("lm_head_rank", 64))
+        lm_head_n_hot = int(config.get("lm_head_n_hot", 8192))
         lm_head_per_row_alpha = bool(config.get("lm_head_per_row_alpha", True))
+        default_linear_codec = str(config.get("default_linear_codec", "e8_table16"))
+        codec_layers = config.get("codec_layers")
+        layer_codecs = config.get("layer_codecs")
         default_ignored = (
             ["embed_tokens", "vision_tower", "vision_adapter", "vision_projection"]
-            if fmt == "packed_e8_scale4_v5"
+            if fmt in ("packed_e8_scale4_v5", "muse_mixed_v2")
             else ["lm_head", "embed_tokens"]
         )
         ignored = config.get("ignored_layers", default_ignored)
@@ -3264,12 +4284,65 @@ class SubFP4Config(QuantizationConfig):
             q8_0_modules=q8_0_modules,
             lm_head_format=lm_head_format,
             lm_head_rank=lm_head_rank,
+            lm_head_n_hot=lm_head_n_hot,
             lm_head_per_row_alpha=lm_head_per_row_alpha,
+            default_linear_codec=default_linear_codec,
+            codec_layers=codec_layers if isinstance(codec_layers, dict) else None,
+            layer_codecs=layer_codecs if isinstance(layer_codecs, dict) else None,
         )
 
     def get_quant_method(self, layer: nn.Module, prefix: str) -> Optional[QuantizeMethodBase]:
-        if HAS_VLLM and self.format in ("packed_e8_v1", "packed_e8_scale4_v5"):
+        if HAS_VLLM and self.format in ("packed_e8_v1", "packed_e8_scale4_v5", "muse_mixed_v2"):
             _ensure_loaded_model_patches()
+
+        # Native mixed-codec dense dispatch (`muse_mixed_v2`: `e8_table16` + `trellis_l14` + `e8_res24` + `q8_0` + `e8_hot_nvfp4_r64`)
+        if self.is_mixed_v2:
+            if HAS_VLLM:
+                _patch_muse_glimmer_packed_e8_loader(only_if_loaded=False)
+            is_lm_head = (
+                (ParallelLMHead is not None and isinstance(layer, ParallelLMHead))
+                or layer.__class__.__name__ == "ParallelLMHead"
+            )
+            if is_lm_head:
+                if "markov" not in prefix:
+                    if self.lm_head_format == "nvfp4_gs16_r64_archead":
+                        return SubFP4MuseV5NVFP4R64LMHeadMethod(self)
+                    return SubFP4E8HotNVFP4R64LMHeadMethod(self)
+                return None
+            is_vocab_emb = (
+                (VocabParallelEmbedding is not None and isinstance(layer, VocabParallelEmbedding))
+                or layer.__class__.__name__ == "VocabParallelEmbedding"
+            )
+            if is_vocab_emb:
+                if "markov" not in prefix and self.direct_cpu_embed:
+                    return _SubFP4DirectCPUEmbeddingMethod()
+                return None
+            if isinstance(layer, (LinearBase, nn.Linear)):
+                if "vision" in prefix or _is_prefix_ignored(
+                    prefix, self.ignored_layers, getattr(self, "packed_modules_mapping", None)
+                ):
+                    return UnquantizedLinearMethod() if (HAS_VLLM and isinstance(layer, LinearBase)) else None
+                is_qkv = (
+                    (QKVParallelLinear is not None and isinstance(layer, QKVParallelLinear))
+                    or layer.__class__.__name__ == "QKVParallelLinear"
+                    or bool(getattr(layer, "_is_qkv_parallel", False))
+                )
+                if is_qkv and any("k_proj" in m or "v_proj" in m for m in self.q8_0_modules):
+                    q_codec = self.resolve_mixed_linear_codec(prefix, subproj_override="self_attn.q_proj")
+                    return SubFP4MixedQKVLinearMethod(self, q_codec=q_codec)
+                if any(prefix.endswith(m) for m in self.q8_0_modules):
+                    return SubFP4MuseV5Q8LinearMethod(self)
+                codec = self.resolve_mixed_linear_codec(prefix)
+                if codec == "q8_0":
+                    return SubFP4MuseV5Q8LinearMethod(self)
+                if codec == "trellis_l14":
+                    return SubFP4TrellisL14LinearMethod(self)
+                if codec == "e8_res24":
+                    return SubFP4E8Res24LinearMethod(self)
+                if codec == "e8_table16":
+                    return SubFP4E8Table16LinearMethod(self)
+                raise ValueError(f"Unsupported mixed linear codec {codec!r} resolved for prefix={prefix!r}")
+            return None
 
         # Native Muse v5 (`packed_e8_scale4_v5`) dispatch (`4-Level 2.125 bpw` + `Q8_0 K/V` + `NVFP4+r64 lm_head`)
         if self.is_muse_v5:
@@ -3428,8 +4501,8 @@ class SubFP4Config(QuantizationConfig):
 @register_quantization_config("subfp4_e8")
 class SubFP4E8Config(SubFP4Config):
     """
-    Clean `--quantization subfp4_e8` entry point covering BOTH `packed_e8_v1` AND `Muse v5`
-    (`packed_e8_scale4_v5` auto-detected from `config.json` / `quantization_config`).
+    Unified `--quantization subfp4_e8` entry point covering `packed_e8_v1`, `packed_e8_scale4_v5`,
+    and `muse_mixed_v2` (auto-detected from `config.json` / `quantization_config`).
     """
 
     def get_name(self) -> str:
@@ -3440,7 +4513,12 @@ class SubFP4E8Config(SubFP4Config):
         cfg = dict(config)
         fmt = str(cfg.get("format", "dynamic")).lower()
         if "mode" not in cfg:
-            cfg["mode"] = "e8_scale4" if fmt == "packed_e8_scale4_v5" else "e8"
+            if fmt == "muse_mixed_v2":
+                cfg["mode"] = "mixed_v2"
+            elif fmt == "packed_e8_scale4_v5":
+                cfg["mode"] = "e8_scale4"
+            else:
+                cfg["mode"] = "e8"
         return super().from_config(cfg)  # type: ignore[return-value]
 
     @classmethod
@@ -3453,8 +4531,12 @@ class SubFP4E8Config(SubFP4Config):
         del hf_config
         if user_quant == "subfp4_e8":
             return "subfp4_e8"
-        if user_quant is None and isinstance(hf_quant_cfg, dict) and hf_quant_cfg.get("quant_method") == "subfp4_e8":
-            return "subfp4_e8"
+        if user_quant is None and isinstance(hf_quant_cfg, dict):
+            qm = hf_quant_cfg.get("quant_method")
+            if qm == "subfp4_e8":
+                return "subfp4_e8"
+            if hf_quant_cfg.get("format") == "muse_mixed_v2" and qm not in ("subfp4", "subfp4_muse_v5"):
+                return "subfp4_e8"
         return None
 
 
@@ -4819,21 +5901,25 @@ def _patch_muse_glimmer_packed_e8_loader(only_if_loaded: bool = False) -> None:
                 vllm_config = args[0]
             qcfg = getattr(vllm_config, "quant_config", None) if vllm_config is not None else None
             qname = getattr(qcfg, "get_name", lambda: "")() if qcfg is not None else ""
-            is_v5 = bool(getattr(qcfg, "is_muse_v5", False) or getattr(qcfg, "format", None) == "packed_e8_scale4_v5")
+            is_compact = bool(
+                getattr(qcfg, "is_muse_v5", False)
+                or getattr(qcfg, "is_mixed_v2", False)
+                or getattr(qcfg, "format", None) in ("packed_e8_scale4_v5", "muse_mixed_v2")
+            )
             is_subfp4 = (
-                is_v5
+                is_compact
                 or isinstance(qcfg, SubFP4Config)
                 or qname in ("subfp4", "subfp4_e8", "subfp4_muse_v5", "subfp4_experimental_12b")
             )
             tp_size = int(getattr(getattr(vllm_config, "parallel_config", None), "tensor_parallel_size", 1) or 1)
             want_direct_emb = False
             if tp_size == 1 and OrigVocabEmb is not None:
-                if is_v5:
+                if is_compact:
                     want_direct_emb = bool(getattr(qcfg, "direct_cpu_embed", True))
                 elif is_subfp4 and _env_flag(("SUBFP4_CPU_EMBED", "MUSE_V5_DIRECT_CPU_EMBED"), default=False):
                     want_direct_emb = True
 
-            # 1. Init-time RoPE clamp (`1,048,576 -> max_model_len`, saving `201.33 MB` BEFORE peak!)
+            # 1. Init-time RoPE clamp (`1,048,576 -> max_model_len`, saving `201.33 MB` BEFORE peak when max_model_len < 1M!)
             clamped_rope = False
             text_cfg = None
             orig_max_pos = None
@@ -4850,7 +5936,7 @@ def _patch_muse_glimmer_packed_e8_loader(only_if_loaded: bool = False) -> None:
             # 2. Direct-to-pinned-CPU VocabParallelEmbedding injection BEFORE GPU allocation (`0.00 MB` spike!)
             saved_vocab_cls = getattr(mod, "VocabParallelEmbedding", None)
             if want_direct_emb and OrigVocabEmb is not None:
-                emb_qcfg = qcfg if (is_v5 and qcfg is not None) else _DirectCPUVocabQuantCfg()
+                emb_qcfg = qcfg if (is_compact and qcfg is not None) else _DirectCPUVocabQuantCfg()
 
                 def _direct_vocab_factory(num_embeddings: int, embedding_dim: int, *a: Any, **kw: Any):
                     if kw.get("quant_config") is None:
@@ -4884,15 +5970,16 @@ def _patch_muse_glimmer_packed_e8_loader(only_if_loaded: bool = False) -> None:
 
     def _subfp4_muse_load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> set[str]:
         qcfg = getattr(self, "quant_config", None)
-        is_v5 = bool(
+        is_compact = bool(
             getattr(qcfg, "is_muse_v5", False)
-            or getattr(qcfg, "format", None) == "packed_e8_scale4_v5"
-            or any(".e8_scales_idx4" in k for k, _ in self.named_parameters())
+            or getattr(qcfg, "is_mixed_v2", False)
+            or getattr(qcfg, "format", None) in ("packed_e8_scale4_v5", "muse_mixed_v2")
+            or any((".e8_scales_idx4" in k or ".trellis_weights" in k) for k, _ in self.named_parameters())
         )
-        if is_v5:
+        if is_compact:
             mod_map = dict(self.named_modules())
 
-            def _filter_v5_weights():
+            def _filter_compact_weights():
                 for name, tensor in weights:
                     if "vision" in name and getattr(self, "vision_encoder", None) is None:
                         continue
@@ -4907,11 +5994,13 @@ def _patch_muse_glimmer_packed_e8_loader(only_if_loaded: bool = False) -> None:
                         mpath = vllm_name[: -len(".e8_scale4_levels")]
                         target_mod = mod_map.get(mpath)
                         if target_mod is not None:
-                            target_mod.m5_levels = tuple(float(x) for x in tensor.float().reshape(-1).tolist()[:4])
+                            lv_tup = tuple(float(x) for x in tensor.float().reshape(-1).tolist()[:4])
+                            target_mod.m5_levels = lv_tup
+                            target_mod.s7_levels = lv_tup
                         continue
                     yield (name, tensor)
 
-            loaded = orig_load(self, _filter_v5_weights())
+            loaded = orig_load(self, _filter_compact_weights())
             emb = getattr(getattr(self, "model", None), "embed_tokens", None)
             if emb is not None and hasattr(emb, "_subfp4_cpu_weight"):
                 if "weight" in emb._parameters and emb._parameters["weight"] is not None:
@@ -5026,7 +6115,7 @@ def _patch_gpu_model_runner_hygiene() -> None:
         _emit_vram_trace("before_load_model")
         res = orig_load(self, *args, **kwargs)
         if _env_flag(("SUBFP4_TRIM_ROPE", "MUSE_V5_TRIM_ROPE"), default=True) and hasattr(self, "model"):
-            max_len = int(getattr(getattr(self, "model_config", None), "max_model_len", 262144) or 262144)
+            max_len = int(getattr(getattr(self, "model_config", None), "max_model_len", 1_048_576) or 1_048_576)
             for m in self.model.modules():
                 cs = getattr(m, "cos_sin_cache", None)
                 if isinstance(cs, torch.Tensor) and cs.is_cuda and cs.ndim == 2 and int(cs.shape[0]) > max_len:
@@ -5105,9 +6194,9 @@ def _ensure_loaded_model_patches() -> None:
 def _subfp4_runtime_compile_tag() -> str:
     """Deterministic tag for graph-altering SubFP4 runtime flags so vLLM AOT caches never collide across modes."""
     parts: List[str] = []
-    if _env_flag(("SUBFP4_E8_W2A16",), default=False):
+    if _env_flag(("SUBFP4_E8_W2A16", "SUBFP4_MIXED_W2A16"), default=False):
         parts.append("w2a16")
-    elif _env_flag(("SUBFP4_E8_W2A8", "MUSE_V5_W2A8"), default=False):
+    elif _env_flag(("SUBFP4_E8_W2A8", "MUSE_V5_W2A8", "SUBFP4_MIXED_W2A8"), default=False):
         parts.append("w2a8")
     if _env_flag(("SUBFP4_CPU_EMBED", "GOSS_5090_CPU_EMBED", "MUSE_V5_DIRECT_CPU_EMBED"), default=False):
         parts.append("cpu_embed")
@@ -5136,7 +6225,7 @@ def _is_vcfg_subfp4(vllm_config: Any) -> bool:
         hf_qcfg = getattr(getattr(mcfg, "hf_config", None), "quantization_config", None)
         if isinstance(hf_qcfg, dict) and (
             hf_qcfg.get("quant_method") in ("subfp4", "subfp4_e8", "subfp4_muse_v5", "subfp4_experimental_12b")
-            or hf_qcfg.get("format") == "packed_e8_scale4_v5"
+            or hf_qcfg.get("format") in ("packed_e8_scale4_v5", "muse_mixed_v2")
         ):
             return True
     return False

@@ -23,13 +23,15 @@ from subfp4.e8_codebook import (
 
 
 def test_version_and_public_exports() -> None:
-    assert subfp4.__version__ == "0.6.2"
+    assert subfp4.__version__ == "0.7.0"
     for attr in (
         "pack_e8", "e8_gemm", "e8_gemm_w2a8", "e8_gemm_w2a16",
         "e8_moe_gemm", "e8_moe_gemm_w2a8", "e8_dequant", "bifp4_gemm", "trifp4_gemm",
         "E8KVCacheSideState", "compile_e8_kv_lib", "e8_kv_flash_decode",
         "HetMoEBucket", "pack_e8_12b_u8", "e8_12b_dense_gemm", "e8_het_moe_forward",
         "NVMePreadLRUEngramTable",
+        "PACKED_MUSE_MIXED_V2_FORMAT", "SubFP4MixedRuntime",
+        "e8_table16_gemm", "trellis_l14_gemm", "e8_res24_gemm", "e8_hot_nvfp4_r64_lm_head",
     ):
         assert hasattr(subfp4, attr), f"Missing export: {attr}"
 
@@ -442,8 +444,10 @@ def test_v060_e8_kv_het12b_cli_and_s16_dedup(
         "subfp4_e8_w2a8.cu",
         "subfp4_e8_kv_sm120.cu",
         "subfp4_e8_het12b_sm120.cu",
+        "subfp4_mixed_sm120.cu",
         "e8_lut_const.cuh",
         "e8_12b_lut_const.cuh",
+        "e8_8b_lut_const.cuh",
     ):
         assert (ops_e8.CSRC_DIR / fname).is_file(), f"Missing packaged csrc file: {fname}"
     assert ops_e8_het12b.CU_PATH.is_file()

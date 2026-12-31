@@ -44,6 +44,7 @@ from safetensors.torch import save_file as _st_save_file
 
 PACKED_E8_FORMAT = "packed_e8_v1"
 PACKED_E8_SCALE4_V5_FORMAT = "packed_e8_scale4_v5"
+PACKED_MUSE_MIXED_V2_FORMAT = "muse_mixed_v2"
 CANONICAL_CODEBOOK = "E8-E2M1-1KB-RM13"
 
 TOKENIZER_FILENAMES = (
@@ -463,7 +464,17 @@ def verify_e8_checkpoint(
 
     fmt_val = str(qcfg.get("format", ""))
     is_scale4_v5 = fmt_val == PACKED_E8_SCALE4_V5_FORMAT
-    if is_scale4_v5:
+    is_mixed_v2 = fmt_val == PACKED_MUSE_MIXED_V2_FORMAT
+    if is_mixed_v2:
+        if qcfg.get("quant_method") not in ("subfp4", "subfp4_e8"):
+            errors.append(
+                f"quant_method must be 'subfp4' or 'subfp4_e8' for {PACKED_MUSE_MIXED_V2_FORMAT}, "
+                f"got {qcfg.get('quant_method')!r}"
+            )
+        lv4 = qcfg.get("scale4_levels")
+        if not isinstance(lv4, (list, tuple)) or len(lv4) != 4:
+            errors.append(f"scale4_levels must be a 4-float list, got {lv4!r}")
+    elif is_scale4_v5:
         if qcfg.get("quant_method") not in ("subfp4", "subfp4_e8", "subfp4_muse_v5"):
             errors.append(
                 f"quant_method must be 'subfp4', 'subfp4_e8', or 'subfp4_muse_v5' for {PACKED_E8_SCALE4_V5_FORMAT}, "
@@ -485,7 +496,7 @@ def verify_e8_checkpoint(
             errors.append(f"scale_dtype must be 'ue4m3', got {qcfg.get('scale_dtype')!r}")
     if qcfg.get("codebook") != CANONICAL_CODEBOOK:
         errors.append(f"codebook must be {CANONICAL_CODEBOOK!r}, got {qcfg.get('codebook')!r}")
-    gs = int(qcfg.get("group_size", 16 if is_scale4_v5 else 128))
+    gs = int(qcfg.get("group_size", 16 if (is_scale4_v5 or is_mixed_v2) else 128))
     if gs not in (16, 128):
         errors.append(f"group_size must be 16 or 128, got {gs}")
     apply_rht128 = bool(qcfg.get("apply_rht128", True))
@@ -550,7 +561,7 @@ def verify_e8_checkpoint(
                     nel *= d
                 nb = nel * dtype_bytes.get(dt, 2)
                 total_bytes += nb
-                if any(s in k for s in (".e8_", ".w13_e8_", ".w2_e8_")):
+                if any(s in k for s in (".e8_", ".w13_e8_", ".w2_e8_", ".trellis_")):
                     e8_bytes += nb
                 else:
                     mm = _mxfp4_exp_re.search(k)
@@ -584,7 +595,7 @@ def verify_e8_checkpoint(
 
     def _check_group(base: str, tag: str, is_moe: bool) -> None:
         ck = f"{base}.{tag}e8_codes"
-        sk = f"{base}.{tag}e8_scales_idx4" if is_scale4_v5 else f"{base}.{tag}e8_scales"
+        sk = f"{base}.{tag}e8_scales_idx4" if (is_scale4_v5 or is_mixed_v2) else f"{base}.{tag}e8_scales"
         ak = f"{base}.{tag}e8_alpha_row"
         rk = f"{base}.{tag}e8_rht_signs"
         eff_gs = _resolve_proj_gs(base, tag, is_moe)
@@ -606,7 +617,7 @@ def verify_e8_checkpoint(
             errors.append(f"Missing {sk}")
         else:
             s_shp, s_dt, _ = tensor_meta[sk]
-            if is_scale4_v5:
+            if is_scale4_v5 or is_mixed_v2:
                 if s_dt not in ("U16", "I16"):
                     errors.append(f"{sk}: expected U16/I16, got {s_dt}")
                 if s_shp != (*lead, N, K // 128):
@@ -637,6 +648,34 @@ def verify_e8_checkpoint(
                 if r_shp not in valid_r_shapes:
                     errors.append(f"{rk}: expected one of {valid_r_shapes}, got {r_shp}")
 
+        if is_mixed_v2 and not is_moe:
+            t16_k = f"{base}.e8_table16"
+            r8_k = f"{base}.e8_res8_codes"
+            bt_k = f"{base}.e8_beta_row"
+            has_t16 = t16_k in tensor_meta
+            has_res = (r8_k in tensor_meta) or (bt_k in tensor_meta)
+            if has_t16 and has_res:
+                errors.append(f"{base}: ambiguous codec (both e8_table16 and e8_res24 tensors present)")
+            elif has_t16:
+                t_shp, t_dt, _ = tensor_meta[t16_k]
+                if t_dt != "U8" or t_shp != (4, 4):
+                    errors.append(f"{t16_k}: expected U8 (4, 4), got {t_dt} {t_shp}")
+            elif has_res:
+                if r8_k not in tensor_meta:
+                    errors.append(f"Missing {r8_k} for e8_res24 layer {base}")
+                else:
+                    r8_shp, r8_dt, _ = tensor_meta[r8_k]
+                    if r8_dt != "U8" or r8_shp != (N, K // 8):
+                        errors.append(f"{r8_k}: expected U8 {(N, K // 8)}, got {r8_dt} {r8_shp}")
+                if bt_k not in tensor_meta:
+                    errors.append(f"Missing {bt_k} for e8_res24 layer {base}")
+                else:
+                    b_shp, b_dt, _ = tensor_meta[bt_k]
+                    if b_dt != "F32" or b_shp != (N,):
+                        errors.append(f"{bt_k}: expected F32 {(N,)}, got {b_dt} {b_shp}")
+            else:
+                errors.append(f"{base}: missing e8_table16 or e8_res8_codes/e8_beta_row for muse_mixed_v2")
+
     for ck in dense_codes:
         _check_group(ck[: -len(".e8_codes")], "", is_moe=False)
     for ck in moe_w13_codes:
@@ -652,7 +691,13 @@ def verify_e8_checkpoint(
                 if bkey not in tensor_meta:
                     errors.append(f"Missing {bkey} (gpt_oss_padding.has_expert_bias=True)")
 
-    if is_scale4_v5:
+    codec_counts: Dict[str, int] = {}
+    gpu_text_bytes = 0
+    embed_bytes = 0
+    vision_bytes = 0
+    lm_head_bytes = 0
+
+    if is_scale4_v5 or is_mixed_v2:
         q8_weights = [k for k in tensor_meta if k.endswith(".q8_weight")]
         for qk in q8_weights:
             base_q = qk[: -len(".q8_weight")]
@@ -666,46 +711,195 @@ def verify_e8_checkpoint(
                 s_shp, s_dt, _ = tensor_meta[qs]
                 if s_dt != "F16" or s_shp != (w_shp[0], w_shp[1] // 32):
                     errors.append(f"{qs}: expected F16 {(w_shp[0], w_shp[1] // 32)}, got {s_dt} {s_shp}")
-        if qcfg.get("lm_head_format") == "nvfp4_gs16_r64_archead":
+        if is_scale4_v5 and qcfg.get("lm_head_format") == "nvfp4_gs16_r64_archead":
             for suffix in ("nvfp4_q_packed", "nvfp4_scales", "nvfp4_alpha", "nvfp4_lr_A", "nvfp4_lr_B"):
                 if not any(k.endswith(f".{suffix}") or k == suffix for k in tensor_meta):
                     errors.append(f"Missing NVFP4+r64 lm_head tensor ending with .{suffix}")
 
+    trellis_weights_keys: List[str] = []
+    if is_mixed_v2:
+        trellis_weights_keys = [k for k in tensor_meta if k.endswith(".trellis_weights")]
+        for tk in trellis_weights_keys:
+            base_t = tk[: -len(".trellis_weights")]
+            tw_shp, tw_dt, _ = tensor_meta[tk]
+            if tw_dt not in ("I32", "U32") or len(tw_shp) != 5 or tw_shp[2:] != (4, 32, 4):
+                errors.append(f"{tk}: expected 5D I32/U32 [N/64, K/128, 4, 32, 4], got {tw_dt} {tw_shp}")
+                continue
+            N_t, K_t = tw_shp[0] * 64, tw_shp[1] * 128
+            ak_t = f"{base_t}.trellis_alpha_row"
+            rk_t = f"{base_t}.trellis_rht_signs"
+            if ak_t not in tensor_meta:
+                errors.append(f"Missing {ak_t}")
+            else:
+                a_shp, a_dt, _ = tensor_meta[ak_t]
+                if a_dt != "F32" or a_shp != (N_t,):
+                    errors.append(f"{ak_t}: expected F32 {(N_t,)}, got {a_dt} {a_shp}")
+            if apply_rht128:
+                if rk_t not in tensor_meta:
+                    errors.append(f"Missing {rk_t}")
+                else:
+                    r_shp, r_dt, _ = tensor_meta[rk_t]
+                    if r_dt != "I8" or r_shp != (K_t,):
+                        errors.append(f"{rk_t}: expected I8 {(K_t,)}, got {r_dt} {r_shp}")
+
+        # Validate compact `e8_hot_nvfp4_r64` lm_head when declared
+        if qcfg.get("lm_head_format") == "e8_hot_nvfp4_r64":
+            req_head = (
+                "lm_head.hot_row_ids",
+                "lm_head.hot_nvfp4_q_packed",
+                "lm_head.hot_nvfp4_scales",
+                "lm_head.hot_nvfp4_alpha",
+                "lm_head.cold_e8_codes",
+                "lm_head.cold_e8_scales",
+                "lm_head.cold_e8_alpha",
+                "lm_head.cold_rht_signs",
+                "lm_head.lr_A",
+                "lm_head.lr_B",
+            )
+            missing_h = [hk for hk in req_head if hk not in tensor_meta]
+            for hk in missing_h:
+                errors.append(f"Missing compact lm_head tensor {hk}")
+            if not missing_h:
+                n_hot = int(tensor_meta["lm_head.hot_row_ids"][0][0])
+                n_cold = int(tensor_meta["lm_head.cold_e8_codes"][0][0])
+                K_h = int(tensor_meta["lm_head.cold_e8_codes"][0][1]) * 8
+                V_h = n_hot + n_cold
+                exp_specs = [
+                    ("lm_head.hot_row_ids", (n_hot,), ("I32",)),
+                    ("lm_head.hot_nvfp4_q_packed", (n_hot, K_h // 2), ("U8",)),
+                    ("lm_head.hot_nvfp4_scales", (n_hot, K_h // 16), ("U8",)),
+                    ("lm_head.hot_nvfp4_alpha", (n_hot,), ("F32",)),
+                    ("lm_head.cold_e8_codes", (n_cold, K_h // 8), ("U16", "I16")),
+                    ("lm_head.cold_e8_scales", (n_cold, K_h // 16), ("U8",)),
+                    ("lm_head.cold_e8_alpha", (n_cold,), ("F32",)),
+                    ("lm_head.cold_rht_signs", (K_h,), ("I8",)),
+                ]
+                for hk, e_shp, e_dts in exp_specs:
+                    g_shp, g_dt, _ = tensor_meta[hk]
+                    if g_dt not in e_dts or g_shp != e_shp:
+                        errors.append(f"{hk}: expected {e_dts} {e_shp}, got {g_dt} {g_shp}")
+                lrA_shp, lrA_dt, _ = tensor_meta["lm_head.lr_A"]
+                lrB_shp, lrB_dt, _ = tensor_meta["lm_head.lr_B"]
+                exp_rank = int(qcfg.get("lm_head_rank", lrA_shp[1] if len(lrA_shp) == 2 else 64))
+                if lrA_dt != "BF16" or lrA_shp != (V_h, exp_rank):
+                    errors.append(f"lm_head.lr_A: expected BF16 {(V_h, exp_rank)}, got {lrA_dt} {lrA_shp}")
+                if lrB_dt != "BF16" or lrB_shp != (exp_rank, K_h):
+                    errors.append(f"lm_head.lr_B: expected BF16 {(exp_rank, K_h)}, got {lrB_dt} {lrB_shp}")
+
+        # Validate codec manifest consistency against actual tensors
+        manifest_codecs = qcfg.get("codec_layers") or {}
+        if isinstance(manifest_codecs, dict):
+            for codec_name, sub_map in manifest_codecs.items():
+                if not isinstance(sub_map, dict):
+                    continue
+                for subpath, layer_ids in sub_map.items():
+                    if not isinstance(layer_ids, (list, tuple)):
+                        continue
+                    for li in layer_ids:
+                        cands = (
+                            f"model.language_model.layers.{int(li)}.{subpath}",
+                            f"model.layers.{int(li)}.{subpath}",
+                        )
+                        if codec_name == "trellis_l14":
+                            if not any(f"{b}.trellis_weights" in tensor_meta for b in cands):
+                                errors.append(f"Manifest declares trellis_l14 at layer {li} {subpath}, missing trellis_weights")
+                        elif codec_name == "e8_res24":
+                            if not any(f"{b}.e8_res8_codes" in tensor_meta for b in cands):
+                                errors.append(f"Manifest declares e8_res24 at layer {li} {subpath}, missing e8_res8_codes")
+                        elif codec_name == "e8_table16":
+                            if not any(f"{b}.e8_table16" in tensor_meta for b in cands):
+                                errors.append(f"Manifest declares e8_table16 at layer {li} {subpath}, missing e8_table16")
+
+        n_t16 = sum(1 for k in dense_codes if f"{k[:-len('.e8_codes')]}.e8_table16" in tensor_meta)
+        n_r24 = sum(1 for k in dense_codes if f"{k[:-len('.e8_codes')]}.e8_res8_codes" in tensor_meta)
+        n_q8 = sum(1 for k in tensor_meta if k.endswith(".q8_weight"))
+        codec_counts = {
+            "e8_table16": n_t16,
+            "trellis_l14": len(trellis_weights_keys),
+            "e8_res24": n_r24,
+            "q8_0": n_q8,
+        }
+        for k, (shp, dt, _sf) in tensor_meta.items():
+            nel = 1
+            for d in shp:
+                nel *= d
+            nb = nel * dtype_bytes.get(dt, 2)
+            low_k = k.lower()
+            if "vision" in low_k:
+                vision_bytes += nb
+            elif "embed_tokens" in low_k:
+                embed_bytes += nb
+            else:
+                gpu_text_bytes += nb
+                if low_k.startswith("lm_head."):
+                    lm_head_bytes += nb
+
     if len(moe_w13_codes) != len(moe_w2_codes):
         errors.append(f"Mismatched MoE w13 ({len(moe_w13_codes)}) vs w2 ({len(moe_w2_codes)}) counts")
-    if not dense_codes and not moe_w13_codes:
-        errors.append("No E8 dense or MoE tensors found in checkpoint")
+    if not dense_codes and not moe_w13_codes and not trellis_weights_keys:
+        errors.append("No E8 or trellis quantized tensors found in checkpoint")
     for ml in sorted(mxfp4_layers):
         if ml not in mxfp4_layers_seen:
             errors.append(f"mxfp4_layers declares layer {ml} but no MXFP4 expert weights were found")
 
-    if deep_check and apply_rht128 and not errors:
-        # Check RHT signs are strictly {-1, +1} and q/k/v & gate/up share identical signs!
-        rht_cache: Dict[str, torch.Tensor] = {}
-        rht_keys = [k for k in tensor_meta if k.endswith("e8_rht_signs")]
-        by_file: Dict[Path, List[str]] = {}
-        for k in rht_keys:
-            by_file.setdefault(tensor_meta[k][2], []).append(k)
-        for sf, ks in by_file.items():
-            with safe_open(str(sf), framework="pt", device="cpu") as f:
-                for k in ks:
-                    t = f.get_tensor(k)
-                    if not bool(((t == 1) | (t == -1)).all().item()):
-                        errors.append(f"{k}: contains values outside {{-1, +1}}")
-                    rht_cache[k] = t
+    if deep_check and not errors:
+        # 1. Check RHT signs are strictly {-1, +1} and q/k/v & gate/up share identical signs
+        if apply_rht128:
+            rht_cache: Dict[str, torch.Tensor] = {}
+            rht_keys = [k for k in tensor_meta if k.endswith(("e8_rht_signs", "trellis_rht_signs", "cold_rht_signs"))]
+            by_file: Dict[Path, List[str]] = {}
+            for k in rht_keys:
+                by_file.setdefault(tensor_meta[k][2], []).append(k)
+            for sf, ks in by_file.items():
+                with safe_open(str(sf), framework="pt", device="cpu") as f:
+                    for k in ks:
+                        t = f.get_tensor(k)
+                        if not bool(((t == 1) | (t == -1)).all().item()):
+                            errors.append(f"{k}: contains values outside {{-1, +1}}")
+                        rht_cache[k] = t
 
-        for k, t in rht_cache.items():
-            if ".q_proj.e8_rht_signs" in k:
-                for sib in (".k_proj.e8_rht_signs", ".v_proj.e8_rht_signs"):
-                    sk = k.replace(".q_proj.e8_rht_signs", sib)
-                    if sk in rht_cache and not torch.equal(t, rht_cache[sk]):
-                        errors.append(f"RHT sign mismatch between {k} and {sk} (must match for QKVParallelLinear)")
-            elif ".gate_proj.e8_rht_signs" in k:
-                uk = k.replace(".gate_proj.e8_rht_signs", ".up_proj.e8_rht_signs")
-                if uk in rht_cache and not torch.equal(t, rht_cache[uk]):
-                    errors.append(f"RHT sign mismatch between {k} and {uk} (must match for MergedColumnParallelLinear)")
+            for k, t in rht_cache.items():
+                if ".q_proj.e8_rht_signs" in k:
+                    for sib in (".k_proj.e8_rht_signs", ".v_proj.e8_rht_signs"):
+                        sk = k.replace(".q_proj.e8_rht_signs", sib)
+                        if sk in rht_cache and not torch.equal(t, rht_cache[sk]):
+                            errors.append(f"RHT sign mismatch between {k} and {sk} (must match for QKVParallelLinear)")
+                elif ".gate_proj.e8_rht_signs" in k:
+                    uk = k.replace(".gate_proj.e8_rht_signs", ".up_proj.e8_rht_signs")
+                    if uk in rht_cache and not torch.equal(t, rht_cache[uk]):
+                        errors.append(f"RHT sign mismatch between {k} and {uk} (must match for MergedColumnParallelLinear)")
 
-    return {
+        # 2. Check finite float tensors (zero NaN/Inf), positive alphas, valid E4M3 table16, sorted hot_row_ids
+        if is_mixed_v2 or is_scale4_v5:
+            check_by_file: Dict[Path, List[str]] = {}
+            for k, (_shp, dt, sf) in tensor_meta.items():
+                if dt in ("F32", "F16", "BF16") and "vision" not in k.lower() and "embed_tokens" not in k.lower():
+                    check_by_file.setdefault(sf, []).append(k)
+                elif k.endswith(".e8_table16") or k == "lm_head.hot_row_ids":
+                    check_by_file.setdefault(sf, []).append(k)
+            for sf, ks in check_by_file.items():
+                with safe_open(str(sf), framework="pt", device="cpu") as f:
+                    for k in ks:
+                        t = f.get_tensor(k)
+                        if k == "lm_head.hot_row_ids":
+                            if t.numel() > 0:
+                                n_cold_chk = int(tensor_meta["lm_head.cold_e8_codes"][0][0])
+                                V_chk = int(t.numel()) + n_cold_chk
+                                if int(t.min().item()) < 0 or int(t.max().item()) >= V_chk:
+                                    errors.append(f"{k}: indices out of [0, {V_chk})")
+                                if t.numel() > 1 and not bool((t[1:] > t[:-1]).all().item()):
+                                    errors.append(f"{k}: must be strictly ascending without duplicates")
+                        elif k.endswith(".e8_table16"):
+                            if bool((t >= 127).any().item()):
+                                errors.append(f"{k}: contains invalid/negative/NaN E4M3 magnitude byte >= 127")
+                        else:
+                            tf = t.float()
+                            if not bool(torch.isfinite(tf).all().item()):
+                                errors.append(f"{k}: contains NaN or Inf")
+                            elif k.endswith(("alpha_row", "nvfp4_alpha", "cold_e8_alpha")) and not bool((tf > 0).all().item()):
+                                errors.append(f"{k}: contains non-positive alpha <= 0")
+
+    report_out: Dict[str, Any] = {
         "ok": len(errors) == 0,
         "source_model_ref": source_ref,
         "model_dir": str(mdir),
@@ -719,7 +913,7 @@ def verify_e8_checkpoint(
         "apply_rht128": apply_rht128,
         "num_shards": len(shard_files),
         "num_tensors": len(tensor_meta),
-        "e8_dense_layers": len(dense_codes),
+        "e8_dense_layers": len(dense_codes) + len(trellis_weights_keys),
         "e8_moe_layers": len(moe_w13_codes),
         "e8_dspark": bool(qcfg.get("e8_dspark", False)),
         "e8_dspark_layers": sum(1 for k in moe_w13_codes if k.startswith("mtp.")),
@@ -732,6 +926,14 @@ def verify_e8_checkpoint(
         "errors": errors,
         "warnings": warnings,
     }
+    if is_mixed_v2:
+        report_out["codec_counts"] = codec_counts
+        report_out["gpu_text_weight_bytes"] = gpu_text_bytes
+        report_out["gpu_text_weight_gb"] = round(gpu_text_bytes / 1e9, 4)
+        report_out["lm_head_weight_mb"] = round(lm_head_bytes / 1e6, 2)
+        report_out["embed_weight_gb"] = round(embed_bytes / 1e9, 4)
+        report_out["vision_weight_gb"] = round(vision_bytes / 1e9, 4)
+    return report_out
 
 
 # =============================================================================

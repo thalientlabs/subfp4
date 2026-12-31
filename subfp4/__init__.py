@@ -1,5 +1,5 @@
 """
-SubFP4 v0.6.0: Zero-Spill Blackwell `12b/16b` E8 Lattice, `2-Bit E8-KV`, `TriFP4`, & `BiFP4` Serving Stack
+SubFP4 v0.7.0: Zero-Spill Blackwell Mixed-Codec E8/Trellis, 1M `E8-KV`, `TriFP4`, & `BiFP4` Serving Stack
 ===========================================================================================================
 Unified Blackwell inference stack covering consumer/workstation (`sm_120a`) and datacenter
 (`NVIDIA B300 sm_103a`) GPUs with automatic compute-capability and batch-size dispatch,
@@ -9,19 +9,22 @@ Unified Blackwell inference stack covering consumer/workstation (`sm_120a`) and 
     Unified zero-duplication Dense + Single-Launch Fused MoE + `W2A16` / `W2A8` / `W2A4` + fused `RHT_128`.
   - `12b/16b` Heterogeneous E8 (`1.5625 bpw` 12b + `2.0625 bpw` 16b): Zero-divergence 4-bucket MoE,
     hybrid Dense (`packed_e8_12b_v1`, `packed_e8_het12_16_v1`), & NVMe Engram LRU cache.
-  - `Muse v5` (`packed_e8_scale4_v5`, `4-Level 2.125 bpw` + `Q8_0 GS=32` K/V + `NVFP4+r64` `ARCHead`):
-    Zero-spill `sm_120a` kernels, direct-to-pinned-CPU `embed_tokens`, and init-time RoPE clamping.
-  - `2-Bit E8-KV` (`e8_k4v2` `3.3125 bpw` & `e8_k2v2_qjl` `2.625 bpw`): Zero-spill `sm_120a` paged KV
-    cache & Split-K GQA FlashDecoding plugin for 262K+ context serving under tight VRAM budgets.
+  - `Mixed-Codec Dense` (`muse_mixed_v2`: `e8_table16` + `trellis_l14` + `e8_res24` + `q8_0` +
+    `e8_hot_nvfp4_r64` compact `lm_head`) and backward-compatible `packed_e8_scale4_v5`:
+    Zero-spill `sm_120a` W2A16/W2A8 kernels, direct-to-pinned-CPU `embed_tokens`, and init-time RoPE clamping.
+  - `2-Bit E8-KV` (`e8_k4v2`, `e8_k2v2_qjl`, `e8_k2v2_gt`): Zero-spill `sm_120a` paged KV cache,
+    collision-free scheduler-owned request slots, flattened split scratch, GQA-native fused prefill,
+    and Split-K GQA FlashDecoding verified up to `1,048,576` (`1M`) context tokens.
 """
 from __future__ import annotations
 
-__version__ = "0.6.2"
+__version__ = "0.7.0"
 
 __all__ = [
     "__version__",
     "PACKED_E8_FORMAT",
     "PACKED_E8_SCALE4_V5_FORMAT",
+    "PACKED_MUSE_MIXED_V2_FORMAT",
     "resolve_model_dir",
     "export_e8_checkpoint",
     "verify_e8_checkpoint",
@@ -33,6 +36,7 @@ __all__ = [
     "SubFP4E8Runtime",
     "SubFP4E8MoERuntime",
     "SubFP4E8W2A8Runtime",
+    "SubFP4MixedRuntime",
     "SubFP4Linear",
     "SubFP4E8Linear",
     "pack_bifp4",
@@ -69,6 +73,12 @@ __all__ = [
     "subfp4_lm_head_fp8",
     "E8KVCacheSideState",
     "compile_e8_kv_lib",
+    "choose_num_splits",
+    "compute_max_bs_product",
+    "clear_stream_scratch_cache",
+    "e8_kv_build_tok_meta",
+    "e8_kv_rht128_bf16",
+    "e8_kv_update_ctrl_and_mu",
     "e8_kv_store",
     "e8_kv_flash_decode",
     "e8_kv_dequant_range",
@@ -91,6 +101,26 @@ __all__ = [
     "e8_scale4_gemm_w2a8",
     "q8_0_linear",
     "nvfp4_r64_lm_head",
+    "pack_t4x4_e4m3_to_u32",
+    "pack_trellis_l14_cpu",
+    "trellis_1mad_decode_u14_cpu",
+    "apply_rht128_cpu",
+    "unapply_rht128_cpu",
+    "pack_e8_table16_sm120",
+    "pack_e8_res24_sm120",
+    "e8_table16_dequant_sm120",
+    "trellis_l14_dequant_sm120",
+    "e8_res24_dequant_sm120",
+    "e8_table16_gemm",
+    "e8_table16_fused2_gemm",
+    "trellis_l14_gemm",
+    "e8_res24_gemm",
+    "e8_hot_nvfp4_r64_lm_head",
+    "compute_cold_row_ids",
+    "dequant_e8_table16_cpu",
+    "dequant_trellis_l14_cpu",
+    "dequant_e8_res24_cpu",
+    "dequant_e8_hot_nvfp4_r64_cpu",
 ]
 
 _E8_EXPORTS = frozenset({
@@ -116,10 +146,40 @@ _E8_EXPORTS = frozenset({
 _E8_KV_EXPORTS = frozenset({
     "E8KVCacheSideState",
     "compile_e8_kv_lib",
+    "choose_num_splits",
+    "compute_max_bs_product",
+    "clear_stream_scratch_cache",
+    "e8_kv_build_tok_meta",
+    "e8_kv_rht128_bf16",
+    "e8_kv_update_ctrl_and_mu",
     "e8_kv_store",
     "e8_kv_flash_decode",
     "e8_kv_dequant_range",
     "e8_kv_prefill_attention_single_seq",
+})
+
+_MIXED_EXPORTS = frozenset({
+    "SubFP4MixedRuntime",
+    "pack_t4x4_e4m3_to_u32",
+    "pack_trellis_l14_cpu",
+    "trellis_1mad_decode_u14_cpu",
+    "apply_rht128_cpu",
+    "unapply_rht128_cpu",
+    "pack_e8_table16_sm120",
+    "pack_e8_res24_sm120",
+    "e8_table16_dequant_sm120",
+    "trellis_l14_dequant_sm120",
+    "e8_res24_dequant_sm120",
+    "e8_table16_gemm",
+    "e8_table16_fused2_gemm",
+    "trellis_l14_gemm",
+    "e8_res24_gemm",
+    "e8_hot_nvfp4_r64_lm_head",
+    "compute_cold_row_ids",
+    "dequant_e8_table16_cpu",
+    "dequant_trellis_l14_cpu",
+    "dequant_e8_res24_cpu",
+    "dequant_e8_hot_nvfp4_r64_cpu",
 })
 
 _E8_HET12B_EXPORTS = frozenset({
@@ -148,9 +208,20 @@ _MUSE_V5_EXPORTS = frozenset({
 
 
 def __getattr__(name: str):
-    if name in ("PACKED_E8_FORMAT", "PACKED_E8_SCALE4_V5_FORMAT", "resolve_model_dir", "export_e8_checkpoint", "verify_e8_checkpoint", "append_mtp_shard"):
+    if name in (
+        "PACKED_E8_FORMAT",
+        "PACKED_E8_SCALE4_V5_FORMAT",
+        "PACKED_MUSE_MIXED_V2_FORMAT",
+        "resolve_model_dir",
+        "export_e8_checkpoint",
+        "verify_e8_checkpoint",
+        "append_mtp_shard",
+    ):
         from . import checkpoint
         return getattr(checkpoint, name)
+    if name in _MIXED_EXPORTS:
+        from . import ops_mixed
+        return getattr(ops_mixed, name)
     if name in _MUSE_V5_EXPORTS:
         from . import ops_muse_v5
         return getattr(ops_muse_v5, name)

@@ -1,13 +1,14 @@
 """
-SubFP4 v0.5.3 Production CLI (`subfp4 serve`, `subfp4 verify`, `subfp4 info`)
+SubFP4 v0.7.0 Production CLI (`subfp4 serve`, `subfp4 verify`, `subfp4 info`)
 =============================================================================
-One-command Blackwell serving runner wrapping `vllm serve --quantization subfp4`,
-covering all 5 flagship models (`Muse-Glimmer-1.5-30B`, `Qwen4-35B-A3B`,
-`GLM-5.3-Flash-320B`, `DeepSeek-V4.1-Flash-552B`, `gpt-oss-120b`), shared
-local/HuggingFace revision-pinned snapshot resolution, 1-flag `--mtp [N]`,
-`--dspark [N]`, and `--dflash <drafter_repo> [--spec-tokens N]` speculative
-decoding, explicit `--trust-remote-code` opt-in, sensitive-flag log redaction,
-and private `.so` JIT caching.
+One-command Blackwell serving runner wrapping `vllm serve --quantization subfp4` / `subfp4_e8`,
+covering flagship dense and MoE models (`Muse-Glimmer-1.5-30B`, `Qwen4-35B-A3B`,
+`GLM-5.3-Flash-320B`, `DeepSeek-V4.1-Flash-552B`, `gpt-oss-120b`), mixed-codec
+(`e8_table16`, `trellis_l14`, `e8_res24`, `q8_0`, `e8_hot_nvfp4_r64`) checkpoints,
+1M-context collision-free `E8-KV` (`e8_k4v2`, `e8_k2v2_qjl`), shared local/HuggingFace
+revision-pinned snapshot resolution, 1-flag `--mtp [N]`, `--dspark [N]`, and
+`--dflash <drafter_repo> [--spec-tokens N]` speculative decoding, explicit
+`--trust-remote-code` opt-in, sensitive-flag log redaction, and private `.so` JIT caching.
 """
 from __future__ import annotations
 
@@ -23,7 +24,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import __version__
-from .checkpoint import PACKED_E8_FORMAT, is_hf_repo_id, resolve_model_dir, verify_e8_checkpoint
+from .checkpoint import (
+    PACKED_E8_FORMAT,
+    PACKED_E8_SCALE4_V5_FORMAT,
+    PACKED_MUSE_MIXED_V2_FORMAT,
+    is_hf_repo_id,
+    resolve_model_dir,
+    verify_e8_checkpoint,
+)
 
 _SENSITIVE_EXACT_FLAGS = frozenset({
     "--api-key",
@@ -95,11 +103,14 @@ def _cmd_info(_args: argparse.Namespace) -> int:
     info: Dict[str, Any] = {
         "subfp4_version": __version__,
         "checkpoint_format": PACKED_E8_FORMAT,
+        "supported_formats": [PACKED_E8_FORMAT, PACKED_E8_SCALE4_V5_FORMAT, PACKED_MUSE_MIXED_V2_FORMAT],
         "python": sys.version.split()[0],
         "torch": torch.__version__,
         "cuda_available": torch.cuda.is_available(),
         "cuda_version": torch.version.cuda,
-        "modes": ["bifp4", "trifp4", "e8"],
+        "modes": ["bifp4", "trifp4", "e8", "mixed_v2"],
+        "mixed_codecs": ["e8_table16", "trellis_l14", "e8_res24", "q8_0", "e8_hot_nvfp4_r64"],
+        "kv_cache_dtypes": ["e8_k4v2", "e8_k2v2_qjl", "e8_k2v2_gt"],
         "supported_fleet_models": [
             "Muse-Glimmer-1.5-30B-E8",
             "Qwen4-35B-A3B-E8",
@@ -307,12 +318,20 @@ def _cmd_serve(args: argparse.Namespace, extra_vllm_args: List[str]) -> int:
                 if not rep.get("ok", False):
                     print(f"[subfp4 serve] Checkpoint verification failed: {rep.get('errors')}", file=sys.stderr)
                     return 1
-                print(
-                    f"[subfp4 serve] Verified `{orig_model_ref}`: "
-                    f"format={rep['format']} | dense_e8={rep['e8_dense_layers']} | "
-                    f"moe_e8={rep['e8_moe_layers']} | total_gb={rep['total_weight_gb']:.2f}",
-                    flush=True,
-                )
+                if rep.get("format") == PACKED_MUSE_MIXED_V2_FORMAT:
+                    print(
+                        f"[subfp4 serve] Verified `{orig_model_ref}`: "
+                        f"format={rep['format']} | codecs={rep.get('codec_counts')} | "
+                        f"gpu_text_gb={rep.get('gpu_text_weight_gb', 0.0):.4f} | total_gb={rep['total_weight_gb']:.2f}",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[subfp4 serve] Verified `{orig_model_ref}`: "
+                        f"format={rep['format']} | dense_e8={rep['e8_dense_layers']} | "
+                        f"moe_e8={rep['e8_moe_layers']} | total_gb={rep['total_weight_gb']:.2f}",
+                        flush=True,
+                    )
 
     env = dict(os.environ)
     vram_gb = _query_gpu_vram_gb()
@@ -365,10 +384,10 @@ def _cmd_serve(args: argparse.Namespace, extra_vllm_args: List[str]) -> int:
 
     e8_kv_mode = args.e8_kv or env.get("SUBFP4_E8_KV", "").strip() or None
     if e8_kv_mode is not None:
-        if e8_kv_mode not in ("e8_k4v2", "e8_k2v2_qjl"):
+        if e8_kv_mode not in ("e8_k4v2", "e8_k2v2_qjl", "e8_k2v2_gt"):
             print(
                 f"[subfp4 serve] ERROR: Unsupported --e8-kv / SUBFP4_E8_KV mode {e8_kv_mode!r}; "
-                "expected 'e8_k4v2' or 'e8_k2v2_qjl'.",
+                "expected 'e8_k4v2', 'e8_k2v2_qjl', or 'e8_k2v2_gt'.",
                 file=sys.stderr,
             )
             return 2
@@ -413,7 +432,7 @@ def _cmd_serve(args: argparse.Namespace, extra_vllm_args: List[str]) -> int:
             qm_auto = "subfp4_experimental_12b"
         elif isinstance(qcfg_file, dict) and (
             qcfg_file.get("quant_method") in ("subfp4_e8", "subfp4_muse_v5")
-            or qcfg_file.get("format") == "packed_e8_scale4_v5"
+            or qcfg_file.get("format") in ("packed_e8_scale4_v5", "muse_mixed_v2")
         ):
             qm_auto = "subfp4_e8"
         else:
@@ -575,10 +594,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_info = sub.add_parser("info", help="Show SubFP4, GPU, CUDA, and vLLM environment info")
     p_info.set_defaults(_fn=_cmd_info)
 
-    p_ver = sub.add_parser("verify", help="Verify a packed_e8_v1 checkpoint directory or HuggingFace repo ID")
+    p_ver = sub.add_parser(
+        "verify",
+        help="Verify a SubFP4 checkpoint directory or HuggingFace repo ID (packed_e8_v1, packed_e8_scale4_v5, muse_mixed_v2)",
+    )
     p_ver.add_argument("model_dir", type=str, help="Local checkpoint directory or HuggingFace model ID")
     p_ver.add_argument("--revision", type=str, default=None, help="Optional Git revision/commit SHA for HF repo IDs")
-    p_ver.add_argument("--deep", action="store_true", help="Also verify RHT sign values and q/k/v + gate/up sign parity")
+    p_ver.add_argument(
+        "--deep",
+        action="store_true",
+        help="Also verify finite scales, codec tables/indices, RHT sign values, and q/k/v + gate/up sign parity",
+    )
     p_ver.set_defaults(_fn=_cmd_verify)
 
     p_srv = sub.add_parser(
@@ -672,9 +698,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_srv.add_argument(
         "--e8-kv",
         type=str,
-        choices=["e8_k4v2", "e8_k2v2_qjl"],
+        choices=["e8_k4v2", "e8_k2v2_qjl", "e8_k2v2_gt"],
         default=None,
-        help="Enable zero-spill Blackwell 2-Bit E8-KV cache (`e8_k4v2` or `e8_k2v2_qjl`; automatically configures HND layout, block-size 128, TRITON_ATTN, and sliding_window skip)",
+        help="Enable zero-spill Blackwell 2-Bit E8-KV cache (`e8_k4v2`, `e8_k2v2_qjl`, or `e8_k2v2_gt`; supports up to 1M context with collision-free request slots, HND layout, block-size 128, TRITON_ATTN, and sliding_window skip)",
     )
     p_srv.add_argument(
         "--pad-k3072",
