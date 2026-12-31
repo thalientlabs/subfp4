@@ -20,6 +20,7 @@ import torch
 
 from .ops_e8_kv import (
     BLOCK_SIZE,
+    DEFAULT_MAX_PREFIX_ROOTS,
     HEAD_DIM,
     E8KVCacheSideState,
     choose_num_splits,
@@ -53,6 +54,65 @@ _E8_KV_REGISTERED = False
 _ACTIVE_E8_KV_DTYPE: Optional[str] = None
 _SLOT_MGR: Optional["E8KVRequestSlotManager"] = None
 _LAYER_STATES: List[E8KVCacheSideState] = []
+
+
+def get_e8_kv_min_capability() -> int:
+    """E8-KV runs on NVIDIA Ampere sm_80+ (FP16 Tensor Core MMA + `subfp4_fp4_compat.cuh` LUT shims)."""
+    return 80
+
+
+def is_e8_kv_apc_enabled() -> bool:
+    """
+    Return True when opt-in APC-native `b0` prefix-root caching is enabled for E8-KV.
+    Set `SUBFP4_E8_KV_ENABLE_APC=1` (also honors legacy `SUBFP4_E8_KV_ALLOW_PREFIX_CACHE=1`).
+    Defaults to False until live GPU APC certification completes.
+    """
+    for env_k in ("SUBFP4_E8_KV_ENABLE_APC", "SUBFP4_E8_KV_ALLOW_PREFIX_CACHE"):
+        if os.environ.get(env_k, "").strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    return False
+
+
+def resolve_e8_kv_max_prefix_roots(apc_enabled: Optional[bool] = None) -> int:
+    """Return GPU prefix-root table capacity (default 256 when APC is enabled, 0 when disabled)."""
+    if apc_enabled is None:
+        apc_enabled = is_e8_kv_apc_enabled()
+    if not apc_enabled:
+        return 0
+    raw = os.environ.get("SUBFP4_E8_KV_MAX_PREFIX_ROOTS", "").strip()
+    if raw:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    return DEFAULT_MAX_PREFIX_ROOTS
+
+
+def _apply_e8kv_apc_policy(cache_cfg: Any, src_tag: str, logger: Any = None) -> bool:
+    """
+    Enforce E8-KV APC policy on `cache_cfg`:
+      - When `SUBFP4_E8_KV_ENABLE_APC=1`, preserves `enable_prefix_caching=True` (backed by
+        the GPU `b0`-keyed atomic prefix-root table at `block_size=128`, `MU_END_POS=128`).
+      - Otherwise keeps the safe v0.7 default (`enable_prefix_caching=False`).
+    Returns True if prefix caching remains enabled on `cache_cfg`.
+    """
+    if cache_cfg is None:
+        return False
+    dt_s = str(getattr(cache_cfg, "cache_dtype", "auto"))
+    if dt_s not in E8_KV_DTYPE_SPEC:
+        return bool(getattr(cache_cfg, "enable_prefix_caching", False))
+    allow_apc = is_e8_kv_apc_enabled()
+    if not allow_apc and getattr(cache_cfg, "enable_prefix_caching", False):
+        cache_cfg.enable_prefix_caching = False
+        msg = (
+            f"[SubFP4 E8-KV] Disabled automatic prefix caching for kv_cache_dtype={dt_s} "
+            f"(via {src_tag}; safe v0.7 default; set SUBFP4_E8_KV_ENABLE_APC=1 to enable "
+            f"b0-keyed GPU prefix-root APC)"
+        )
+        if logger is not None:
+            logger.info("%s", msg)
+        print(msg, flush=True)
+    return bool(getattr(cache_cfg, "enable_prefix_caching", False))
 
 
 class E8KVRequestSlotManager:
@@ -307,27 +367,11 @@ def register_e8_kv_vllm_plugin() -> None:
     logger = init_logger(__name__)
     _patch_runner_slot_binding()
 
-    # Automatically disable prefix caching for custom E8-KV dtypes so shared physical blocks never
-    # bypass per-request BF16 sink/recent windows or mix distinct per-request `mu` vectors.
-    # Note: vLLM's `CacheConfig` is a Pydantic dataclass whose compiled validator bypasses
-    # monkey-patched `__post_init__`, so we hook `CacheConfig.__init__`,
-    # `EngineArgs.create_engine_config`, AND `Scheduler.__init__`.
+    # Enforce E8-KV APC policy across Pydantic CacheConfig, EngineArgs, Scheduler, EngineCore, and VllmConfig.
+    # Safe v0.7 default keeps APC disabled unless opt-in `SUBFP4_E8_KV_ENABLE_APC=1` is set
+    # (activating the GPU `b0`-keyed atomic prefix-root table at `MU_END_POS=128` / `--block-size 128`).
     def _enforce_e8kv_disable_apc(cache_cfg: Any, src_tag: str) -> None:
-        if cache_cfg is None:
-            return
-        dt_s = str(getattr(cache_cfg, "cache_dtype", "auto"))
-        allow_apc = os.environ.get("SUBFP4_E8_KV_ALLOW_PREFIX_CACHE", "").strip().lower() in (
-            "1", "true", "yes", "on"
-        )
-        if dt_s in E8_KV_DTYPE_SPEC and not allow_apc and getattr(cache_cfg, "enable_prefix_caching", False):
-            cache_cfg.enable_prefix_caching = False
-            msg = (
-                f"[SubFP4 E8-KV] Disabled automatic prefix caching for kv_cache_dtype={dt_s} "
-                f"(via {src_tag}; preserves per-request BF16 sink/recent window and mu-centering; "
-                f"set SUBFP4_E8_KV_ALLOW_PREFIX_CACHE=1 to override)"
-            )
-            logger.info("%s", msg)
-            print(msg, flush=True)
+        _apply_e8kv_apc_policy(cache_cfg, src_tag, logger=logger)
 
     try:
         from vllm.config.cache import CacheConfig
@@ -481,10 +525,7 @@ def register_e8_kv_vllm_plugin() -> None:
                         os.environ["VLLM_KV_CACHE_LAYOUT"] = "HND"
                     if getattr(vcfg.cache_config, "kv_cache_layout", None) is None:
                         vcfg.cache_config.kv_cache_layout = "HND"
-                    allow_apc = os.environ.get("SUBFP4_E8_KV_ALLOW_PREFIX_CACHE", "").strip().lower() in (
-                        "1", "true", "yes", "on"
-                    )
-                    if not allow_apc and getattr(vcfg.cache_config, "enable_prefix_caching", False):
+                    if not is_e8_kv_apc_enabled() and getattr(vcfg.cache_config, "enable_prefix_caching", False):
                         vcfg.cache_config.enable_prefix_caching = False
                 return _orig_resolve_layout(*args, **kwargs)
 
@@ -531,6 +572,7 @@ def register_e8_kv_vllm_plugin() -> None:
         layer_idx = _extract_layer_idx(layer_name)
         _, rep = compile_e8_kv_lib(require_zero_spill=True)
         max_reqs = max(1, int(self._e8kv_max_num_seqs))
+        max_prefix_roots = resolve_e8_kv_max_prefix_roots()
         _get_or_create_slot_mgr(max_reqs=max_reqs, device=device)
         st = E8KVCacheSideState(
             layer_idx=layer_idx,
@@ -540,6 +582,7 @@ def register_e8_kv_vllm_plugin() -> None:
             enable_bf16_window=True,
             enable_mu_centering=bool(spec_info["enable_mu_centering"]),
             max_reqs=max_reqs,
+            max_prefix_roots=max_prefix_roots,
         )
         sm_cnt = torch.cuda.get_device_properties(device).multi_processor_count
         sp1 = choose_num_splits(1, self._e8kv_max_model_len, int(self.num_kv_heads), sm_cnt)
@@ -555,13 +598,15 @@ def register_e8_kv_vllm_plugin() -> None:
         _LAYER_STATES.append(st)
         if layer_idx == 3:
             logger.info(
-                "[SubFP4 E8-KV] Activated sm_120a %s (%d B/head/tok, %d kernels, 0 spills) | "
-                "max_model_len=%d max_reqs=%d | flat_split_scratch=%.3f MB",
+                "[SubFP4 E8-KV] Activated %s %s (%d B/head/tok, %d kernels, 0 spills) | "
+                "max_model_len=%d max_reqs=%d max_prefix_roots=%d | flat_split_scratch=%.3f MB",
+                rep.get("arch", "sm_80+"),
                 spec_info["mode"],
                 spec_info["state_content_bytes"],
                 rep["num_kernels"],
                 self._e8kv_max_model_len,
                 max_reqs,
+                max_prefix_roots,
                 st.split_scratch_nbytes() / 1e6,
             )
         return st
@@ -619,6 +664,7 @@ def register_e8_kv_vllm_plugin() -> None:
             state,
             slot_mapping=smap,
             block_tables=attn_metadata.block_table,
+            block_size=self._e8kv_block_size,
         )
         e8_kv_store(
             k_in,

@@ -146,16 +146,33 @@ def _find_cutlass_include() -> str:
     )
 
 
-def _detect_e8_arch(device: Optional[int] = None) -> str:
-    dev = torch.cuda.current_device() if device is None else int(device)
-    major, minor = torch.cuda.get_device_capability(dev)
+def _detect_sm_arch(
+    device: Optional[int] = None,
+    *,
+    capability: Optional[Tuple[int, int]] = None,
+) -> str:
+    """Detect Blackwell `a`-suffix compile target (`100a`/`103a`/`120a`/`121a`, incl. DGX Spark GB10)."""
+    if capability is not None:
+        major, minor = int(capability[0]), int(capability[1])
+    else:
+        dev = torch.cuda.current_device() if device is None else int(device)
+        major, minor = torch.cuda.get_device_capability(dev)
     if major >= 12:
-        return "120a"
-    if major == 10 and minor >= 3:
-        return "103a"
+        return f"{major}{minor}a"
     if major == 10:
-        return "100a"
-    raise RuntimeError(f"SubFP4 E8 requires Blackwell (sm_120a / sm_103a), got sm_{major}{minor}")
+        return f"{major}{minor}a"
+    raise RuntimeError(
+        f"SubFP4 E8 Blackwell Tensor Core kernels require Blackwell (sm_100a / sm_103a / sm_120a / sm_121a), "
+        f"got sm_{major}{minor}"
+    )
+
+
+def _detect_e8_arch(
+    device: Optional[int] = None,
+    *,
+    capability: Optional[Tuple[int, int]] = None,
+) -> str:
+    return _detect_sm_arch(device, capability=capability)
 
 
 @contextlib.contextmanager
@@ -258,7 +275,7 @@ def _compile_e2e_ops_cached(arch: str) -> ctypes.CDLL:
 def _compile_e8_cu_cached(cu_name: str, arch: str, verbose_ptxas: bool = False) -> Tuple[ctypes.CDLL, str]:
     cu_path = CSRC_DIR / cu_name
     cuh_path = CSRC_DIR / "e8_lut_const.cuh"
-    is_sm120 = arch.startswith("120")
+    is_sm120 = arch.startswith("12")
     if is_sm120:
         extra_flags = ["-DSUBFP4_ARCH_SM120", f"-I{CSRC_DIR}"]
     else:
@@ -420,7 +437,7 @@ class SubFP4E8Runtime:
         self.device_idx = torch.cuda.current_device() if device is None else int(device)
         self.device = torch.device("cuda", self.device_idx)
         self.arch = _detect_e8_arch(self.device_idx)
-        self.is_sm120 = self.arch.startswith("120")
+        self.is_sm120 = self.arch.startswith("12")
         self.is_sm103 = self.arch.startswith("103")
         self.num_sms = int(torch.cuda.get_device_properties(self.device_idx).multi_processor_count)
         self.num_clusters = self.num_sms // 2
@@ -521,7 +538,7 @@ class SubFP4E8MoERuntime:
         self.device_idx = torch.cuda.current_device() if device is None else int(device)
         self.device = torch.device("cuda", self.device_idx)
         self.arch = _detect_e8_arch(self.device_idx)
-        self.is_sm120 = self.arch.startswith("120")
+        self.is_sm120 = self.arch.startswith("12")
         self.is_sm103 = self.arch.startswith("103")
         self.num_sms = int(torch.cuda.get_device_properties(self.device_idx).multi_processor_count)
         self.num_clusters = self.num_sms // 2
@@ -717,7 +734,7 @@ class SubFP4E8W2A8Runtime:
         self.device_idx = torch.cuda.current_device() if device is None else int(device)
         self.device = torch.device("cuda", self.device_idx)
         self.arch = _detect_e8_arch(self.device_idx)
-        self.is_sm120 = self.arch.startswith("120")
+        self.is_sm120 = self.arch.startswith("12")
         self.supported = self.is_sm120
         self.num_sms = int(torch.cuda.get_device_properties(self.device_idx).multi_processor_count)
         self._bufs: Dict[str, torch.Tensor] = {}

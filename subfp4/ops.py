@@ -43,18 +43,29 @@ CUTLASS_CANDIDATES = (
 )
 
 
-def detect_blackwell_arch() -> str:
-    """Return '120a' for RTX 50-series (sm_120) or '103a'/'100a' for B300/B200 (sm_103/100)."""
-    if not torch.cuda.is_available():
-        return "cpu"
-    major, minor = torch.cuda.get_device_capability(0)
+def _detect_sm_arch(
+    device: Optional[int] = None,
+    *,
+    capability: Optional[Tuple[int, int]] = None,
+) -> str:
+    """Return exact SM compile target (`120a`/`121a` on SM12x Blackwell, `100a`/`103a` on B200/B300, or `{major}{minor}`)."""
+    if capability is not None:
+        major, minor = int(capability[0]), int(capability[1])
+    else:
+        if not torch.cuda.is_available():
+            return "cpu"
+        dev = 0 if device is None else int(device)
+        major, minor = torch.cuda.get_device_capability(dev)
     if major >= 12:
-        return "120a"
-    if major == 10 and minor >= 3:
-        return "103a"
+        return f"{major}{minor}a"
     if major == 10:
-        return "100a"
+        return f"{major}{minor}a"
     return f"{major}{minor}"
+
+
+def detect_blackwell_arch() -> str:
+    """Return '120a'/'121a' for SM12x Blackwell (RTX 50-series / DGX Spark) or '103a'/'100a' for B300/B200."""
+    return _detect_sm_arch(0)
 
 
 def _find_cutlass_include() -> str:
@@ -106,22 +117,24 @@ class SubFP4Runtime:
 
     def __init__(self) -> None:
         self.arch = detect_blackwell_arch()
-        if self.arch not in ("120a", "103a", "100a"):
-            raise RuntimeError(f"SubFP4 requires NVIDIA Blackwell (sm_120a or sm_103a/100a), detected sm_{self.arch}")
-
-        self.is_sm120 = self.arch.startswith("120")
+        self.is_sm120 = self.arch.startswith("12") and self.arch.endswith("a")
         self.is_sm103 = self.arch.startswith("103")
+        is_sm10x = self.arch.startswith("10") and self.arch.endswith("a")
+        if not (self.is_sm120 or is_sm10x):
+            raise RuntimeError(
+                f"SubFP4 BiFP4/TriFP4 requires NVIDIA Blackwell (sm_100a/103a/120a/121a), detected sm_{self.arch}"
+            )
         self.use_v2 = os.environ.get("SUBFP4_USE_V2", "1") != "0"
         self.use_v3 = os.environ.get("SUBFP4_USE_V3", "1") != "0"
         self.lib2: Optional[ctypes.CDLL] = None
         self.ultra_u_warps = 8
 
         if self.is_sm120:
-            self.lib = _compile_cached(CSRC_DIR / "subfp4_sm120.cu", "120a", [])
+            self.lib = _compile_cached(CSRC_DIR / "subfp4_sm120.cu", self.arch, [])
             self._bind_sm120_v1()
             v2_cu = CSRC_DIR / "subfp4_sm120_v2.cu"
             if self.use_v2 and v2_cu.exists():
-                self.lib2 = _compile_cached(v2_cu, "120a", [])
+                self.lib2 = _compile_cached(v2_cu, self.arch, [])
                 self._bind_sm120_v2()
         else:
             cutlass_inc = _find_cutlass_include()

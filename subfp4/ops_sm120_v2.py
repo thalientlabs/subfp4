@@ -47,7 +47,7 @@ class SubFP4SM120V2Runtime:
         if not self.v1.is_sm120:
             raise RuntimeError(f"SubFP4SM120V2Runtime requires sm_120a (RTX 50-series), detected sm_{self.v1.arch}")
 
-        self.lib2 = _compile_cached(CSRC_DIR / "subfp4_sm120_v2.cu", "120a", [])
+        self.lib2 = _compile_cached(CSRC_DIR / "subfp4_sm120_v2.cu", self.v1.arch, [])
 
         # 1. Warp-Specialized GEMV (`M <= 2`)
         self.lib2.bifp4_sm120_v2_gemv_a8_h2.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 6 + [ctypes.c_void_p]

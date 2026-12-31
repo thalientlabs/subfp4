@@ -57,6 +57,31 @@ from .ops_muse_v5 import (
 MIXED_CU_PATH = CSRC_DIR / "subfp4_mixed_sm120.cu"
 E8_LUT_CUH_PATH = CSRC_DIR / "e8_lut_const.cuh"
 E8_8B_LUT_CUH_PATH = CSRC_DIR / "e8_8b_lut_const.cuh"
+FP4_COMPAT_CUH_PATH = CSRC_DIR / "subfp4_fp4_compat.cuh"
+
+
+def _detect_sm_arch(
+    device: Optional[int] = None,
+    *,
+    capability: Optional[Tuple[int, int]] = None,
+) -> str:
+    """
+    Detect CUDA compile target for `subfp4_mixed_sm120.cu`:
+      - Ampere / Ada / Hopper (`sm_80`, `sm_86`, `sm_89`, `sm_90`): plain `f"{major}{minor}"` (default W2A16).
+      - Blackwell (`sm_100a`, `sm_103a`, `sm_120a`, DGX Spark `sm_121a`): exact `f"{major}{minor}a"`.
+    """
+    if capability is not None:
+        major, minor = int(capability[0]), int(capability[1])
+    else:
+        dev = torch.cuda.current_device() if device is None else int(device)
+        major, minor = torch.cuda.get_device_capability(dev)
+    if major < 8:
+        raise RuntimeError(
+            f"SubFP4 mixed-codec kernels require NVIDIA Ampere or newer (sm_80+), got sm_{major}{minor}"
+        )
+    if major >= 12 or major == 10:
+        return f"{major}{minor}a"
+    return f"{major}{minor}"
 
 # Default Gaussian 4x4 E4M3 magnitude table for `e8_table16`
 DEFAULT_TABLE16_E4M3_U8: Tuple[Tuple[int, int, int, int], ...] = (
@@ -92,7 +117,7 @@ def _compile_mixed_cu_cached(
     if not MIXED_CU_PATH.is_file():
         raise FileNotFoundError(f"Missing packaged CUDA source: {MIXED_CU_PATH}")
     deps: List[Path] = [MIXED_CU_PATH]
-    for hdr in (E8_LUT_CUH_PATH, E8_8B_LUT_CUH_PATH):
+    for hdr in (E8_LUT_CUH_PATH, E8_8B_LUT_CUH_PATH, FP4_COMPAT_CUH_PATH):
         if hdr.is_file():
             deps.append(hdr)
 
@@ -461,9 +486,8 @@ class SubFP4MixedRuntime:
         self.device_idx = int(device_idx)
         self.device = torch.device("cuda", self.device_idx)
         major, minor = torch.cuda.get_device_capability(self.device_idx)
-        if major < 12:
-            raise RuntimeError(f"SubFP4 mixed sm_120a kernels require Blackwell sm_120a, got sm_{major}{minor}")
-        self.arch = "120a"
+        self.arch = _detect_sm_arch(self.device_idx, capability=(major, minor))
+        self.supports_w2a8 = major >= 12
         self.num_sms = int(torch.cuda.get_device_properties(self.device_idx).multi_processor_count)
 
         self.lib, self.ptxas_log = _compile_mixed_cu_cached(
@@ -844,7 +868,7 @@ def _e8_table16_gemm_op(
         )
         return out.view(*orig_shape[:-1], N)
 
-    if not use_w2a8:
+    if not (use_w2a8 and rt.supports_w2a8):
         n_chunk = _tiled_w2a16_chunk_rows(N, K)
         dq_buf = rt.ensure_bf16_scratch("w_dequant_bf16", n_chunk * K)
 
@@ -964,7 +988,7 @@ def _e8_table16_fused2_gemm_op(
             )
         return out.view(*orig_shape[:-1], N)
 
-    if not use_w2a8:
+    if not (use_w2a8 and rt.supports_w2a8):
         n_chunk = _tiled_w2a16_chunk_rows(max(int(n0), n1), K)
         dq_buf = rt.ensure_bf16_scratch("w_dequant_bf16", n_chunk * K)
 
@@ -1081,7 +1105,7 @@ def _trellis_l14_gemm_op(
         )
         return out.view(*orig_shape[:-1], N)
 
-    if not use_w2a8:
+    if not (use_w2a8 and rt.supports_w2a8):
         n_chunk = _tiled_w2a16_chunk_rows(N, K)
         dq_buf = rt.ensure_bf16_scratch("w_dequant_bf16", n_chunk * K)
 
@@ -1183,7 +1207,7 @@ def _e8_res24_gemm_op(
         )
         return out.view(*orig_shape[:-1], N)
 
-    if not use_w2a8:
+    if not (use_w2a8 and rt.supports_w2a8):
         n_chunk = _tiled_w2a16_chunk_rows(N, K)
         dq_buf = rt.ensure_bf16_scratch("w_dequant_bf16", n_chunk * K)
 

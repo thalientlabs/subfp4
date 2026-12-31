@@ -629,16 +629,17 @@ def test_1m_e8_kv_slots_flattened_scratch_and_z3_proofs() -> None:
     assert mgr.get_seq_slot_epoch(2) == (e_slot, e_epoch)
     assert mgr.get_seq_slot_epoch(3) == c_se
 
-    # 3. Full Z3 proof suite (27/27 UNSAT + 27/27 buggy mutations caught, incl. all 5 1M E8-KV theorems!)
+    # 3. Full Z3 proof suite (29/29 UNSAT + 29/29 buggy mutations caught, incl. 5 1M E8-KV + 2 APC/LUT theorems!)
     pytest.importorskip("z3")
     from subfp4.z3_proofs import run_all_proofs
 
     z3_rep = run_all_proofs()
     assert z3_rep["all_passed"] is True, z3_rep
-    assert z3_rep["proved_count"] == z3_rep["total_theorems"] == 27
-    assert z3_rep["bugs_caught_count"] == z3_rep["total_theorems"] == 27
+    assert z3_rep["proved_count"] == z3_rep["total_theorems"] == 29
+    assert z3_rep["bugs_caught_count"] == z3_rep["total_theorems"] == 29
     tids = [r["theorem_id"] for r in z3_rep["results"]]
     assert sum(1 for tid in tids if tid.startswith("E8KV_1M_T")) == 5, tids
+    assert sum(1 for tid in tids if tid.startswith("E8KV_APC_T")) == 2, tids
 
 
 def test_v070_public_hygiene_zero_internal_jargon() -> None:

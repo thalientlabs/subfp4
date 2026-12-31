@@ -3042,6 +3042,24 @@ _MIXED_FUSED2_DISTINCT_COUNT = 0
 _MIXED_FUSED2_SHARD_IDS_SEEN: set[str] = set()
 
 
+def _current_cuda_major_minor() -> Optional[Tuple[int, int]]:
+    if not torch.cuda.is_available():
+        return None
+    try:
+        dev = torch.cuda.current_device()
+        major, minor = torch.cuda.get_device_capability(dev)
+        return int(major), int(minor)
+    except Exception:
+        return None
+
+
+def _w2a8_supported_on_current_device() -> bool:
+    cap = _current_cuda_major_minor()
+    if cap is None:
+        return True  # CPU / dry-run config construction
+    return cap[0] >= 12
+
+
 def _prewarm_mixed_runtime(max_k: int, use_w2a8: bool = False) -> None:
     rt = SubFP4MixedRuntime.get()
     k_warm = max(6656, int(max_k))
@@ -4074,11 +4092,14 @@ class SubFP4Config(QuantizationConfig):
             else ["lm_head", "embed_tokens"]
         )
         self.ignored_layers = list(ignored_layers if ignored_layers is not None else default_ignored)
+        _w2a8_hw_ok = _w2a8_supported_on_current_device()
         self.e8_w2a16 = _env_flag(("SUBFP4_E8_W2A16",), default=False)
-        self.e8_w2a8 = (not self.e8_w2a16) and _env_flag(("SUBFP4_E8_W2A8",), default=False)
-        self.muse_v5_w2a8 = _env_flag(("MUSE_V5_W2A8", "SUBFP4_E8_W2A8"), default=False)
-        self.mixed_v2_w2a8 = (not _env_flag(("SUBFP4_MIXED_W2A16", "SUBFP4_E8_W2A16"), default=False)) and _env_flag(
-            ("SUBFP4_MIXED_W2A8", "SUBFP4_E8_W2A8"), default=False
+        self.e8_w2a8 = (not self.e8_w2a16) and _w2a8_hw_ok and _env_flag(("SUBFP4_E8_W2A8",), default=False)
+        self.muse_v5_w2a8 = _w2a8_hw_ok and _env_flag(("MUSE_V5_W2A8", "SUBFP4_E8_W2A8"), default=False)
+        self.mixed_v2_w2a8 = (
+            _w2a8_hw_ok
+            and (not _env_flag(("SUBFP4_MIXED_W2A16", "SUBFP4_E8_W2A16"), default=False))
+            and _env_flag(("SUBFP4_MIXED_W2A8", "SUBFP4_E8_W2A8"), default=False)
         )
         self.direct_cpu_embed = _env_flag(
             ("SUBFP4_CPU_EMBED", "MUSE_V5_DIRECT_CPU_EMBED"), default=is_muse_compact
@@ -4203,7 +4224,8 @@ class SubFP4Config(QuantizationConfig):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        # NVIDIA Blackwell: sm_100 / sm_103 (B200/B300) and sm_120 (RTX 5090)
+        # BiFP4 / TriFP4 default config requires NVIDIA Blackwell (sm_100 / sm_103 / sm_120 / sm_121).
+        # Mixed-codec W2A16 (`subfp4_e8` / `subfp4_muse_v5`) and `E8-KV` lower this to Ampere (80).
         return 100
 
     @staticmethod
@@ -4509,6 +4531,12 @@ class SubFP4E8Config(SubFP4Config):
         return "subfp4_e8"
 
     @classmethod
+    def get_min_capability(cls) -> int:
+        # Default W2A16 mixed-codec serving (`muse_mixed_v2`, `packed_e8_scale4_v5`) runs on Ampere sm_80+.
+        # Opt-in W2A8 (`kind::mxf8f6f4`) and legacy Blackwell-only E8 TC paths remain runtime-guarded to >= 120 / 100.
+        return 80
+
+    @classmethod
     def from_config(cls, config: Dict[str, Any]) -> "SubFP4E8Config":
         cfg = dict(config)
         fmt = str(cfg.get("format", "dynamic")).lower()
@@ -4552,7 +4580,9 @@ class SubFP4MuseV5Config(SubFP4Config):
 
     @classmethod
     def get_min_capability(cls) -> int:
-        return 120
+        # Default W2A16 `packed_e8_scale4_v5` + `Q8_0` + `NVFP4` runs on Ampere sm_80+ via `subfp4_fp4_compat.cuh`.
+        # Opt-in W2A8 (`kind::mxf8f6f4`) remains guarded to Blackwell sm_120+.
+        return 80
 
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> "SubFP4MuseV5Config":

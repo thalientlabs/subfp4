@@ -27,14 +27,13 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
-#include <cuda_fp8.h>
-#include <cuda_fp4.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <type_traits>
 
 #include "e8_lut_const.cuh"
+#include "subfp4_fp4_compat.cuh"
 
 namespace e8scale4 {
 
@@ -77,10 +76,7 @@ __device__ __forceinline__ uint32_t h2_to_u32(__half2 h) { uint32_t u; memcpy(&u
 __device__ __forceinline__ __nv_bfloat162 u32_to_bf162(uint32_t u) { __nv_bfloat162 b; memcpy(&b, &u, 4); return b; }
 
 __device__ __forceinline__ __half2 e2m1x2_to_h2_hw(uint32_t byte8) {
-    __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(byte8 & 0xFFu), __NV_E2M1);
-    __half2 h;
-    memcpy(&h, &hr, 4);
-    return h;
+    return subfp4_compat::e2m1x2_to_half2(byte8);
 }
 
 __device__ __forceinline__ void rht128_halfwarp8(float v[8], int sub16) {
@@ -152,6 +148,8 @@ __device__ __forceinline__ void mma_sm120_mxf8f6f4_m16n8k32(
           "f"(c0), "f"(c1), "f"(c2), "f"(c3),
           "r"(sfa), "r"(sfb),
           "n"(0), "n"(0), "n"(BYTE_ID_B), "n"(0));
+#else
+    d0 = c0; d1 = c1; d2 = c2; d3 = c3;
 #endif
 }
 
@@ -270,10 +268,8 @@ e8_scale4_quant_mxfp8_sm120_kernel(
     }
 
     auto cvt4 = [&](float x0, float x1, float x2, float x3) -> uint32_t {
-        __nv_fp8x2_storage_t p01 = __nv_cvt_float2_to_fp8x2(
-            make_float2(x0 * inv_sf, x1 * inv_sf), __NV_SATFINITE, __NV_E4M3);
-        __nv_fp8x2_storage_t p23 = __nv_cvt_float2_to_fp8x2(
-            make_float2(x2 * inv_sf, x3 * inv_sf), __NV_SATFINITE, __NV_E4M3);
+        uint16_t p01 = subfp4_compat::float2_to_e4m3x2_satfinite(x0 * inv_sf, x1 * inv_sf);
+        uint16_t p23 = subfp4_compat::float2_to_e4m3x2_satfinite(x2 * inv_sf, x3 * inv_sf);
         return static_cast<uint32_t>(p01) | (static_cast<uint32_t>(p23) << 16);
     };
 

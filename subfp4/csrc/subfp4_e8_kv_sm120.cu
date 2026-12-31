@@ -19,13 +19,12 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
-#include <cuda_fp8.h>
-#include <cuda_fp4.h>
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
 
 #include "e8_lut_const.cuh"
+#include "subfp4_fp4_compat.cuh"
 
 namespace subfp4_e8kv {
 
@@ -37,7 +36,7 @@ static constexpr int PAGE_BYTES_K2V2_GT = 1088;
 static constexpr int SINK_TOKENS = 4;
 static constexpr int RECENT_TOKENS = 64;
 static constexpr int MU_START_POS = 4;
-static constexpr int MU_END_POS = 256;
+static constexpr int MU_END_POS = 128; // Aligned to --block-size 128 for atomic block-0 APC prefix roots
 static constexpr int CTRL_STRIDE = 32; // 32 * 4 = 128 B exact per slot per layer
 
 static constexpr int CTRL_EPOCH = 0;
@@ -47,6 +46,13 @@ static constexpr int CTRL_SINK_MASK = 3;
 static constexpr int CTRL_RING_LO = 4;
 static constexpr int CTRL_RING_HI = 5;
 static constexpr int CTRL_OWNED_B0 = 6;
+
+static constexpr int PROOT_CTRL_STRIDE = 4; // 4 * 4 = 16 B exact per prefix root per layer
+static constexpr int PROOT_MU_COUNT = 0;
+static constexpr int PROOT_MU_VALID = 1;
+static constexpr int PROOT_SINK_MASK = 2;
+static constexpr int PROOT_FLAGS = 3;
+static constexpr int PROOT_FLAG_READY = 1;
 
 static constexpr float E8_OPT_DIV = 1.03f;
 static constexpr float INV_SQRT128 = 0.08838834764831845f;
@@ -96,17 +102,13 @@ __device__ __forceinline__ __nv_bfloat162 u32_to_bf162(uint32_t u) {
 }
 
 __device__ __forceinline__ float2 e2m1x2_to_f2_hw(uint32_t byte8) {
-    __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(byte8 & 0xFFu), __NV_E2M1);
-    __half2 h;
-    memcpy(&h, &hr, 4);
-    return __half22float2(h);
+    return __half22float2(subfp4_compat::e2m1x2_to_half2(byte8));
 }
 
 __device__ __forceinline__ __half2 ue4m3_to_h2(uint8_t b) {
     uint8_t u7 = b & 0x7Fu;
     if (u7 == 0x7Fu) return __float2half2_rn(0.0f);
-    __half_raw hr = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(u7), __NV_E4M3);
-    return __half2half2(__half(hr));
+    return __half2half2(subfp4_compat::ue4m3_to_half(u7));
 }
 
 __device__ __forceinline__ __half2 f16_bits_to_clamped_h2(uint16_t bits) {
@@ -119,16 +121,10 @@ __device__ __forceinline__ __half2 f16_bits_to_clamped_h2(uint16_t bits) {
 }
 
 __device__ __forceinline__ uint4 unpack_u32_8e2m1_to_h2x4(uint32_t u, __half2 sc_h2) {
-    __half2_raw r0 = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(u & 0xFFu),         __NV_E2M1);
-    __half2_raw r1 = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((u >> 8) & 0xFFu),  __NV_E2M1);
-    __half2_raw r2 = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((u >> 16) & 0xFFu), __NV_E2M1);
-    __half2_raw r3 = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>((u >> 24) & 0xFFu), __NV_E2M1);
-    __half2 h0, h1, h2, h3;
-    memcpy(&h0, &r0, 4); memcpy(&h1, &r1, 4); memcpy(&h2, &r2, 4); memcpy(&h3, &r3, 4);
-    h0 = __hmul2(h0, sc_h2);
-    h1 = __hmul2(h1, sc_h2);
-    h2 = __hmul2(h2, sc_h2);
-    h3 = __hmul2(h3, sc_h2);
+    __half2 h0 = __hmul2(subfp4_compat::e2m1x2_to_half2(u & 0xFFu),         sc_h2);
+    __half2 h1 = __hmul2(subfp4_compat::e2m1x2_to_half2((u >> 8) & 0xFFu),  sc_h2);
+    __half2 h2 = __hmul2(subfp4_compat::e2m1x2_to_half2((u >> 16) & 0xFFu), sc_h2);
+    __half2 h3 = __hmul2(subfp4_compat::e2m1x2_to_half2((u >> 24) & 0xFFu), sc_h2);
     uint4 out;
     memcpy(&out.x, &h0, 4); memcpy(&out.y, &h1, 4);
     memcpy(&out.z, &h2, 4); memcpy(&out.w, &h3, 4);
@@ -156,15 +152,13 @@ __device__ __forceinline__ void unpack_u32_8e2m1_scaled(uint32_t u, float scale,
 }
 
 __device__ __forceinline__ float ue4m3_to_float(uint8_t b) {
-    __nv_fp8_storage_t s = static_cast<__nv_fp8_storage_t>(b & 0x7Fu);
-    __half_raw hr = __nv_cvt_fp8_to_halfraw(s, __NV_E4M3);
-    return __half2float(__half(hr));
+    return subfp4_compat::ue4m3_to_float(b);
 }
 
 __device__ __forceinline__ uint8_t float_to_ue4m3_clamped(float val, bool is_zero) {
     if (is_zero || !(val > 0.0f)) return 0u;
     float c = fminf(fmaxf(val, 0.001953125f), 448.0f);
-    return static_cast<uint8_t>(__nv_cvt_float_to_fp8(c, __NV_SATFINITE, __NV_E4M3)) & 0x7Fu;
+    return subfp4_compat::float_to_e4m3_satfinite(c) & 0x7Fu;
 }
 
 __device__ __forceinline__ uint16_t float_to_f16_bits(float val, bool is_zero) {
@@ -492,26 +486,41 @@ e8_kv_build_tok_meta_kernel(
 }
 
 // =============================================================================
-// KERNEL 0B: Collision-Free Control State & In-Place `mu_buf` Updater/Freezer
+// KERNEL 0B: Collision-Free Control State, `mu_buf` Updater, & APC `b0` Prefix-Root Hydrator
 // =============================================================================
 // Grid: (num_seqs), Block: 128 threads. 1 CTA per request -> ZERO inter-CTA race!
-// Reuses ONE 1,024 B FP32 `mu_buf` per slot (sum while accumulating -> frozen mean once count==252).
+// Reuses ONE 1,024 B FP32 `mu_buf` per slot (sum while accumulating -> frozen mean once count==124).
+// On APC hit (pos0 >= 128, fresh_ep), hydrates `(bf16_sink, mu_buf, ctrl)` from `prefix_root[b0 % R]`
+// directly on GPU with zero host sync (100% CUDA-Graph safe).
 __global__ void __launch_bounds__(128, 4)
 e8_kv_update_ctrl_and_mu_kernel(
-    const __nv_bfloat16 * __restrict__ K_in,    // [num_tokens, H_kv, 128]
-    const int64_t * __restrict__ slot_mapping,  // [num_tokens] (nullable; <0 skips CUDA-Graph padding!)
-    const int32_t * __restrict__ q_start_loc,   // [num_seqs + 1]
-    const int32_t * __restrict__ seq_lens,      // [num_seqs]
-    const int32_t * __restrict__ block_tables,  // [num_seqs, max_blocks_per_seq] (nullable; for diagnostic b0)
-    const int32_t * __restrict__ req_slots,     // [num_seqs]
-    const int32_t * __restrict__ req_epochs,    // [num_seqs]
+    const __nv_bfloat16 * __restrict__ K_in,            // [num_tokens, H_kv, 128]
+    const int64_t * __restrict__ slot_mapping,          // [num_tokens] (nullable; <0 skips CUDA-Graph padding!)
+    const int32_t * __restrict__ q_start_loc,           // [num_seqs + 1]
+    const int32_t * __restrict__ seq_lens,              // [num_seqs]
+    const int32_t * __restrict__ block_tables,          // [num_seqs, max_blocks_per_seq] (nullable; b0 root key)
+    const int32_t * __restrict__ req_slots,             // [num_seqs]
+    const int32_t * __restrict__ req_epochs,            // [num_seqs]
+    int num_seqs,
     int max_blocks_per_seq,
     int max_reqs,
     int H_kv,
     int enable_mu,
-    float * __restrict__ mu_buf,                // [max_reqs, H_kv, 128] (nullable when !enable_mu)
-    int32_t * __restrict__ ctrl                 // [max_reqs, 32]
+    int max_prefix_roots,
+    float * __restrict__ mu_buf,                        // [max_reqs, H_kv, 128] (nullable when !enable_mu)
+    int32_t * __restrict__ ctrl,                        // [max_reqs, 32]
+    __nv_bfloat16 * __restrict__ bf16_sink_k,           // [max_reqs, 4, H_kv, 128] (nullable)
+    __nv_bfloat16 * __restrict__ bf16_sink_v,           // [max_reqs, 4, H_kv, 128] (nullable)
+    float * __restrict__ prefix_root_mu,                // [max_prefix_roots, H_kv, 128] (nullable)
+    __nv_bfloat16 * __restrict__ prefix_root_sink_k,    // [max_prefix_roots, 4, H_kv, 128] (nullable)
+    __nv_bfloat16 * __restrict__ prefix_root_sink_v,    // [max_prefix_roots, 4, H_kv, 128] (nullable)
+    int32_t * __restrict__ prefix_root_ctrl,            // [max_prefix_roots, 4] (nullable)
+    int32_t * __restrict__ prefix_root_tag              // [max_prefix_roots] (nullable)
 ) {
+    __shared__ int s_root_mode;
+    __shared__ int s_root_idx;
+    __shared__ int s_b0;
+
     int seq_i = blockIdx.x;
     int d     = threadIdx.x;  // 0..127
 
@@ -535,6 +544,53 @@ e8_kv_update_ctrl_and_mu_kernel(
     bool fresh_ep  = (prev_ep != r_ep);
     bool reset_seq = fresh_ep || (pos0 == 0);
 
+    if (d == 0) {
+        int b0 = (block_tables != nullptr && max_blocks_per_seq > 0)
+                     ? block_tables[(size_t)seq_i * max_blocks_per_seq]
+                     : -1;
+        int r_idx = (max_prefix_roots > 0 && b0 >= 0 && prefix_root_tag != nullptr && prefix_root_ctrl != nullptr)
+                        ? (b0 % max_prefix_roots)
+                        : -1;
+        int mode = 0; // 0=none, 1=APC hydrate, 2=publish complete b0 root, 3=invalidate incomplete b0
+        if (r_idx >= 0) {
+            if (fresh_ep && pos0 >= MU_END_POS) {
+                if (prefix_root_tag[r_idx] == b0 &&
+                    (prefix_root_ctrl[(size_t)r_idx * PROOT_CTRL_STRIDE + PROOT_FLAGS] & PROOT_FLAG_READY) != 0) {
+                    mode = 1;
+                }
+            } else if (pos0 < MU_END_POS) {
+                bool conflict = false;
+                for (int j = 0; j < num_seqs; ++j) {
+                    if (j == seq_i) continue;
+                    int jt0 = q_start_loc[j];
+                    int jt1 = q_start_loc[j + 1];
+                    int jnew = jt1 - jt0;
+                    int jlen = seq_lens[j];
+                    if (jnew <= 0 || jlen <= 0) continue;
+                    if (slot_mapping != nullptr && slot_mapping[jt0] < 0) continue;
+                    int jb0 = block_tables[(size_t)j * max_blocks_per_seq];
+                    if (jb0 < 0 || (jb0 % max_prefix_roots) != r_idx || jb0 == b0) continue;
+                    int jpos0 = jlen - jnew;
+                    if (jpos0 >= MU_END_POS || (jpos0 < MU_END_POS && j < seq_i)) {
+                        conflict = true;
+                        break;
+                    }
+                }
+                if (!conflict) {
+                    mode = (pos1 >= MU_END_POS) ? 2 : ((pos0 == 0) ? 3 : 0);
+                }
+            }
+        }
+        s_root_mode = mode;
+        s_root_idx  = r_idx;
+        s_b0        = b0;
+    }
+    __syncthreads();
+
+    int root_mode = s_root_mode;
+    int root_idx  = s_root_idx;
+    int b0_val    = s_b0;
+
     int prev_mu_cnt   = reset_seq ? 0 : c_ptr[CTRL_MU_COUNT];
     int prev_mu_valid = reset_seq ? 0 : c_ptr[CTRL_MU_VALID];
     int prev_sink_m   = reset_seq ? 0 : c_ptr[CTRL_SINK_MASK];
@@ -544,7 +600,30 @@ e8_kv_update_ctrl_and_mu_kernel(
     int new_mu_cnt   = prev_mu_cnt;
     int new_mu_valid = prev_mu_valid;
 
-    if (enable_mu && mu_buf != nullptr && prev_mu_valid == 0 && pos0 < MU_END_POS) {
+    if (root_mode == 1) {
+        // APC HIT (pos0 >= 128, fresh_ep): hydrate immutable (mu_buf, bf16_sink, ctrl) from prefix_root[root_idx]
+        if (enable_mu && mu_buf != nullptr && prefix_root_mu != nullptr) {
+            for (int h_kv = 0; h_kv < H_kv; ++h_kv) {
+                mu_buf[((size_t)r_slot * H_kv + h_kv) * HEAD_DIM + d] =
+                    prefix_root_mu[((size_t)root_idx * H_kv + h_kv) * HEAD_DIM + d];
+            }
+        }
+        if (bf16_sink_k != nullptr && bf16_sink_v != nullptr &&
+            prefix_root_sink_k != nullptr && prefix_root_sink_v != nullptr) {
+            for (int sp = 0; sp < SINK_TOKENS; ++sp) {
+                for (int h_kv = 0; h_kv < H_kv; ++h_kv) {
+                    size_t s_off = (((size_t)root_idx * SINK_TOKENS + sp) * H_kv + h_kv) * HEAD_DIM + d;
+                    size_t d_off = (((size_t)r_slot   * SINK_TOKENS + sp) * H_kv + h_kv) * HEAD_DIM + d;
+                    bf16_sink_k[d_off] = prefix_root_sink_k[s_off];
+                    bf16_sink_v[d_off] = prefix_root_sink_v[s_off];
+                }
+            }
+        }
+        const int32_t *rc_ptr = prefix_root_ctrl + (size_t)root_idx * PROOT_CTRL_STRIDE;
+        new_mu_cnt   = rc_ptr[PROOT_MU_COUNT];
+        new_mu_valid = enable_mu ? rc_ptr[PROOT_MU_VALID] : 0;
+        prev_sink_m  = rc_ptr[PROOT_SINK_MASK];
+    } else if (enable_mu && mu_buf != nullptr && prev_mu_valid == 0 && pos0 < MU_END_POS) {
         int lo = (pos0 < MU_START_POS) ? MU_START_POS : pos0;
         int hi = (pos1 > MU_END_POS) ? MU_END_POS : pos1;
         int added = (hi > lo) ? (hi - lo) : 0;
@@ -564,6 +643,27 @@ e8_kv_update_ctrl_and_mu_kernel(
                 mu_buf[m_off] = acc * (1.0f / static_cast<float>(MU_END_POS - MU_START_POS));
             } else {
                 mu_buf[m_off] = acc;
+            }
+        }
+    }
+
+    if (root_mode == 2) {
+        // Publish completed block-0 root (pos0 < 128 && pos1 >= 128) into prefix_root[root_idx]
+        if (enable_mu && mu_buf != nullptr && prefix_root_mu != nullptr && new_mu_valid == 1) {
+            for (int h_kv = 0; h_kv < H_kv; ++h_kv) {
+                prefix_root_mu[((size_t)root_idx * H_kv + h_kv) * HEAD_DIM + d] =
+                    mu_buf[((size_t)r_slot * H_kv + h_kv) * HEAD_DIM + d];
+            }
+        }
+        if (pos0 > 0 && bf16_sink_k != nullptr && bf16_sink_v != nullptr &&
+            prefix_root_sink_k != nullptr && prefix_root_sink_v != nullptr) {
+            for (int sp = 0; sp < SINK_TOKENS; ++sp) {
+                for (int h_kv = 0; h_kv < H_kv; ++h_kv) {
+                    size_t s_off = (((size_t)r_slot   * SINK_TOKENS + sp) * H_kv + h_kv) * HEAD_DIM + d;
+                    size_t d_off = (((size_t)root_idx * SINK_TOKENS + sp) * H_kv + h_kv) * HEAD_DIM + d;
+                    prefix_root_sink_k[d_off] = bf16_sink_k[s_off];
+                    prefix_root_sink_v[d_off] = bf16_sink_v[s_off];
+                }
             }
         }
     }
@@ -599,7 +699,20 @@ e8_kv_update_ctrl_and_mu_kernel(
         c_ptr[CTRL_RING_LO] = new_lo;
         c_ptr[CTRL_RING_HI] = new_hi;
         if (block_tables != nullptr && max_blocks_per_seq > 0) {
-            c_ptr[CTRL_OWNED_B0] = block_tables[(size_t)seq_i * max_blocks_per_seq];
+            c_ptr[CTRL_OWNED_B0] = b0_val;
+        }
+
+        if (root_mode == 2) {
+            int32_t *rc_ptr = prefix_root_ctrl + (size_t)root_idx * PROOT_CTRL_STRIDE;
+            rc_ptr[PROOT_MU_COUNT]  = new_mu_cnt;
+            rc_ptr[PROOT_MU_VALID]  = new_mu_valid;
+            rc_ptr[PROOT_SINK_MASK] = smask;
+            rc_ptr[PROOT_FLAGS]     = PROOT_FLAG_READY;
+            __threadfence();
+            prefix_root_tag[root_idx] = b0_val;
+        } else if (root_mode == 3) {
+            prefix_root_ctrl[(size_t)root_idx * PROOT_CTRL_STRIDE + PROOT_FLAGS] = 0;
+            prefix_root_tag[root_idx] = -1;
         }
     }
 }
@@ -629,14 +742,18 @@ e8_kv_store_kernel(
     int n_keys,
     const float * __restrict__ mu_buf,              // [max_reqs, H_kv, 128] (nullable)
     const int32_t * __restrict__ ctrl,              // [max_reqs, 32] (nullable)
-    __nv_bfloat16 * __restrict__ bf16_sink_k,       // [max_reqs, 4, H_kv, 128] (nullable)
-    __nv_bfloat16 * __restrict__ bf16_sink_v,       // [max_reqs, 4, H_kv, 128] (nullable)
-    __nv_bfloat16 * __restrict__ bf16_recent_k,     // [max_reqs, 64, H_kv, 128] (nullable)
-    __nv_bfloat16 * __restrict__ bf16_recent_v,     // [max_reqs, 64, H_kv, 128] (nullable)
+    __nv_bfloat16 * __restrict__ bf16_sink_k,           // [max_reqs, 4, H_kv, 128] (nullable)
+    __nv_bfloat16 * __restrict__ bf16_sink_v,           // [max_reqs, 4, H_kv, 128] (nullable)
+    __nv_bfloat16 * __restrict__ bf16_recent_k,         // [max_reqs, 64, H_kv, 128] (nullable)
+    __nv_bfloat16 * __restrict__ bf16_recent_v,         // [max_reqs, 64, H_kv, 128] (nullable)
+    __nv_bfloat16 * __restrict__ prefix_root_sink_k,    // [max_prefix_roots, 4, H_kv, 128] (nullable)
+    __nv_bfloat16 * __restrict__ prefix_root_sink_v,    // [max_prefix_roots, 4, H_kv, 128] (nullable)
+    int32_t * __restrict__ prefix_root_tag,             // [max_prefix_roots] (nullable)
     int num_tokens,
     int H_kv,
     int sub_per_blk,
     int max_reqs,
+    int max_prefix_roots,
     int center_start_pos,
     int lsq_iters
 ) {
@@ -673,18 +790,38 @@ e8_kv_store_kernel(
     const __nv_bfloat16 *k_src = K_in + ((size_t)t_idx * H_kv + h_kv) * HEAD_DIM + sub16 * 8;
     const __nv_bfloat16 *v_src = V_in + ((size_t)t_idx * H_kv + h_kv) * HEAD_DIM + sub16 * 8;
 
-    // 1. Collision-free request-slot BF16 Sink (pos 0..3) & Logical Circular Recent Ring (pos & 63)!
+    // 1. Collision-free request-slot BF16 Sink (pos 0..3), Prefix-Root Sink Mirror,
+    //    Eviction-Reuse Tag Invalidation, & Logical Circular Recent Ring (pos & 63)!
     if (slot_ok) {
         if (bf16_sink_k != nullptr && pos >= 0 && pos < SINK_TOKENS) {
+            uint4 k_raw = __ldg(reinterpret_cast<const uint4*>(k_src));
+            uint4 v_raw = __ldg(reinterpret_cast<const uint4*>(v_src));
             size_t dst_off = (((size_t)r_slot * SINK_TOKENS + pos) * H_kv + h_kv) * HEAD_DIM + sub16 * 8;
-            *reinterpret_cast<uint4*>(bf16_sink_k + dst_off) = __ldg(reinterpret_cast<const uint4*>(k_src));
-            *reinterpret_cast<uint4*>(bf16_sink_v + dst_off) = __ldg(reinterpret_cast<const uint4*>(v_src));
+            *reinterpret_cast<uint4*>(bf16_sink_k + dst_off) = k_raw;
+            *reinterpret_cast<uint4*>(bf16_sink_v + dst_off) = v_raw;
+            if (prefix_root_sink_k != nullptr && prefix_root_sink_v != nullptr &&
+                max_prefix_roots > 0 && vllm_pb >= 0) {
+                int r_idx = vllm_pb % max_prefix_roots;
+                if (prefix_root_tag == nullptr || prefix_root_tag[r_idx] == vllm_pb) {
+                    size_t pr_off = (((size_t)r_idx * SINK_TOKENS + pos) * H_kv + h_kv) * HEAD_DIM + sub16 * 8;
+                    *reinterpret_cast<uint4*>(prefix_root_sink_k + pr_off) = k_raw;
+                    *reinterpret_cast<uint4*>(prefix_root_sink_v + pr_off) = v_raw;
+                }
+            }
         }
         if (bf16_recent_k != nullptr && pos >= (t_slen - RECENT_TOKENS) && pos >= 0) {
             int ring_idx = pos & (RECENT_TOKENS - 1);
             size_t dst_off = (((size_t)r_slot * RECENT_TOKENS + ring_idx) * H_kv + h_kv) * HEAD_DIM + sub16 * 8;
             *reinterpret_cast<uint4*>(bf16_recent_k + dst_off) = __ldg(reinterpret_cast<const uint4*>(k_src));
             *reinterpret_cast<uint4*>(bf16_recent_v + dst_off) = __ldg(reinterpret_cast<const uint4*>(v_src));
+        }
+    }
+    // Non-root write into a recycled physical block invalidates any stale prefix-root tag cleanly.
+    if (pos >= MU_END_POS && sub16 == 0 && h_kv == 0 &&
+        prefix_root_tag != nullptr && max_prefix_roots > 0 && vllm_pb >= 0) {
+        int r_idx = vllm_pb % max_prefix_roots;
+        if (prefix_root_tag[r_idx] == vllm_pb) {
+            atomicCAS(&prefix_root_tag[r_idx], vllm_pb, -1);
         }
     }
 
@@ -733,8 +870,7 @@ e8_kv_store_kernel(
         auto c2 = [&](float a, float b) -> uint32_t {
             float sa = fminf(fmaxf(a * inv_s, -6.0f), 6.0f);
             float sb = fminf(fmaxf(b * inv_s, -6.0f), 6.0f);
-            return static_cast<uint32_t>(static_cast<uint8_t>(
-                __nv_cvt_float2_to_fp4x2(make_float2(sa, sb), __NV_E2M1, cudaRoundNearest)));
+            return static_cast<uint32_t>(subfp4_compat::float2_to_e2m1x2(sa, sb));
         };
         uint32_t packed = c2(kv[0], kv[1]) | (c2(kv[2], kv[3]) << 8)
                         | (c2(kv[4], kv[5]) << 16) | (c2(kv[6], kv[7]) << 24);
@@ -2282,8 +2418,16 @@ void e8_kv_update_ctrl_and_mu_launch(
     int max_reqs,
     int H_kv,
     int enable_mu,
+    int max_prefix_roots,
     void *mu_buf,
     void *ctrl,
+    void *bf16_sink_k,
+    void *bf16_sink_v,
+    void *prefix_root_mu,
+    void *prefix_root_sink_k,
+    void *prefix_root_sink_v,
+    void *prefix_root_ctrl,
+    void *prefix_root_tag,
     cudaStream_t stream
 ) {
     if (num_seqs <= 0 || H_kv <= 0 || max_reqs <= 0) return;
@@ -2295,12 +2439,21 @@ void e8_kv_update_ctrl_and_mu_launch(
         reinterpret_cast<const int32_t*>(block_tables),
         reinterpret_cast<const int32_t*>(req_slots),
         reinterpret_cast<const int32_t*>(req_epochs),
+        num_seqs,
         max_blocks_per_seq,
         max_reqs,
         H_kv,
         enable_mu,
+        max_prefix_roots,
         reinterpret_cast<float*>(mu_buf),
-        reinterpret_cast<int32_t*>(ctrl)
+        reinterpret_cast<int32_t*>(ctrl),
+        reinterpret_cast<__nv_bfloat16*>(bf16_sink_k),
+        reinterpret_cast<__nv_bfloat16*>(bf16_sink_v),
+        reinterpret_cast<float*>(prefix_root_mu),
+        reinterpret_cast<__nv_bfloat16*>(prefix_root_sink_k),
+        reinterpret_cast<__nv_bfloat16*>(prefix_root_sink_v),
+        reinterpret_cast<int32_t*>(prefix_root_ctrl),
+        reinterpret_cast<int32_t*>(prefix_root_tag)
     );
 }
 
@@ -2326,10 +2479,14 @@ void e8_kv_store_launch(
     void *bf16_sink_v,
     void *bf16_recent_k,
     void *bf16_recent_v,
+    void *prefix_root_sink_k,
+    void *prefix_root_sink_v,
+    void *prefix_root_tag,
     int num_tokens,
     int H_kv,
     int sub_per_blk,
     int max_reqs,
+    int max_prefix_roots,
     int center_start_pos,
     int lsq_iters,
     cudaStream_t stream
@@ -2359,7 +2516,10 @@ void e8_kv_store_launch(
             reinterpret_cast<__nv_bfloat16*>(bf16_sink_v), \
             reinterpret_cast<__nv_bfloat16*>(bf16_recent_k), \
             reinterpret_cast<__nv_bfloat16*>(bf16_recent_v), \
-            num_tokens, H_kv, sub_per_blk, max_reqs, center_start_pos, lsq_iters)
+            reinterpret_cast<__nv_bfloat16*>(prefix_root_sink_k), \
+            reinterpret_cast<__nv_bfloat16*>(prefix_root_sink_v), \
+            reinterpret_cast<int32_t*>(prefix_root_tag), \
+            num_tokens, H_kv, sub_per_blk, max_reqs, max_prefix_roots, center_start_pos, lsq_iters)
     if (mode == 0)      { LAUNCH_STORE(0, static_cast<const void*>(nullptr)); }
     else if (mode == 1) { LAUNCH_STORE(1, qjl_s_mat); }
     else                { LAUNCH_STORE(2, static_cast<const void*>(nullptr)); }

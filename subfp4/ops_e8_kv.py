@@ -54,6 +54,7 @@ except Exception:
 
 E8_KV_CU_PATH = CSRC_DIR / "subfp4_e8_kv_sm120.cu"
 E8_LUT_CUH_PATH = CSRC_DIR / "e8_lut_const.cuh"
+FP4_COMPAT_CUH_PATH = CSRC_DIR / "subfp4_fp4_compat.cuh"
 
 BLOCK_SIZE = 16
 HEAD_DIM = 128
@@ -65,8 +66,10 @@ MU_SLOTS = 512  # Backward-compatible constant
 SINK_TOKENS = 4
 RECENT_TOKENS = 64
 MU_START_POS = 4
-MU_END_POS = 256
+MU_END_POS = 128  # Aligned to --block-size 128 for atomic block-0 APC prefix roots
 CTRL_STRIDE = 32  # 128 B exact per request slot per layer
+PROOT_CTRL_STRIDE = 4  # 16 B exact per prefix root per layer
+DEFAULT_MAX_PREFIX_ROOTS = 256
 
 CTRL_EPOCH = 0
 CTRL_MU_COUNT = 1
@@ -75,6 +78,12 @@ CTRL_SINK_MASK = 3
 CTRL_RING_LO = 4
 CTRL_RING_HI = 5
 CTRL_OWNED_B0 = 6
+
+PROOT_MU_COUNT = 0
+PROOT_MU_VALID = 1
+PROOT_SINK_MASK = 2
+PROOT_FLAGS = 3
+PROOT_FLAG_READY = 1
 
 MODE_NAME_TO_ID = {
     "k4v2_nvfp4_e8": 0,
@@ -136,15 +145,25 @@ def _ptr(t: Optional[torch.Tensor]) -> int:
     return int(t.data_ptr()) if t is not None else 0
 
 
-def _detect_sm_arch(device: Optional[int] = None) -> str:
-    dev = torch.cuda.current_device() if device is None else int(device)
-    major, minor = torch.cuda.get_device_capability(dev)
-    if major >= 12:
-        return "120a"
-    if major == 10 and minor >= 3:
-        return "103a"
-    if major == 10:
-        return "100a"
+def _detect_sm_arch(
+    device: Optional[int] = None,
+    *,
+    capability: Optional[Tuple[int, int]] = None,
+) -> str:
+    """
+    Detect CUDA compile target for E8-KV (`subfp4_e8_kv_sm120.cu`):
+      - Uses standard Ampere `sm_80`+ FP16 Tensor Core MMA + `ldmatrix` (zero `a`-suffix PTX),
+        paired with `subfp4_fp4_compat.cuh` LUT shims on `< sm_100` / `< sm_89`.
+      - Emits plain `f"{major}{minor}"` (`80`, `86`, `89`, `90`, `100`, `103`, `120`, `121`)
+        so DGX Spark GB10 (`sm_121`) never hits chip-locked `sm_120a` cubin errors.
+    """
+    if capability is not None:
+        major, minor = int(capability[0]), int(capability[1])
+    else:
+        dev = torch.cuda.current_device() if device is None else int(device)
+        major, minor = torch.cuda.get_device_capability(dev)
+    if major < 8:
+        raise RuntimeError(f"SubFP4 E8-KV requires NVIDIA Ampere or newer (sm_80+), got sm_{major}{minor}")
     return f"{major}{minor}"
 
 
@@ -237,7 +256,9 @@ def _configure_cdll_argtypes(lib: ctypes.CDLL) -> None:
     lib.e8_kv_build_tok_meta_launch.restype = None
 
     lib.e8_kv_update_ctrl_and_mu_launch.argtypes = [
-        vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, ci, vp, vp, vp,
+        vp, vp, vp, vp, vp, vp, vp,
+        ci, ci, ci, ci, ci, ci,
+        vp, vp, vp, vp, vp, vp, vp, vp, vp, vp,
     ]
     lib.e8_kv_update_ctrl_and_mu_launch.restype = None
 
@@ -247,7 +268,8 @@ def _configure_cdll_argtypes(lib: ctypes.CDLL) -> None:
         vp, vp, vp, vp, vp, vp, ci,
         vp, vp,
         vp, vp, vp, vp,
-        ci, ci, ci, ci, ci, ci, vp,
+        vp, vp, vp,
+        ci, ci, ci, ci, ci, ci, ci, vp,
     ]
     lib.e8_kv_store_launch.restype = None
 
@@ -307,8 +329,9 @@ def compile_e8_kv_lib(
     if not E8_KV_CU_PATH.is_file():
         raise FileNotFoundError(f"Missing packaged CUDA source: {E8_KV_CU_PATH}")
     deps: List[Path] = [E8_KV_CU_PATH]
-    if E8_LUT_CUH_PATH.is_file():
-        deps.append(E8_LUT_CUH_PATH)
+    for hdr in (E8_LUT_CUH_PATH, FP4_COMPAT_CUH_PATH):
+        if hdr.is_file():
+            deps.append(hdr)
 
     compile_flags = ["-O3", "--use_fast_math", "--ptxas-options=-v", f"-I{CSRC_DIR}"]
     key = _compute_so_build_key(deps, arch, compile_flags)
@@ -554,6 +577,7 @@ class E8KVCacheSideState:
         enable_mu_centering: Optional[bool] = None,
         max_reqs: int = 16,
         center_start_pos: int = MU_END_POS,
+        max_prefix_roots: int = DEFAULT_MAX_PREFIX_ROOTS,
     ) -> None:
         self.layer_idx = int(layer_idx)
         self.H_kv = int(H_kv)
@@ -561,6 +585,7 @@ class E8KVCacheSideState:
         self.mode_name = MODE_ID_TO_NAME[self.mode_id]
         self.page_bytes = MODE_ID_TO_PAGE_BYTES[self.mode_id]
         self.max_reqs = max(1, int(max_reqs))
+        self.max_prefix_roots = max(0, int(max_prefix_roots))
         self.device = torch.device(device)
         self.enable_bf16_window = bool(enable_bf16_window)
         if enable_mu_centering is None:
@@ -597,6 +622,36 @@ class E8KVCacheSideState:
             self.bf16_sink_k = self.bf16_sink_v = None
             self.bf16_recent_k = self.bf16_recent_v = None
 
+        # Lightweight physical-block `b0`-keyed GPU Prefix-Root Table (~17.11 MB across 13 layers @ 256 roots)
+        if self.max_prefix_roots > 0:
+            self.prefix_root_tag: Optional[torch.Tensor] = torch.full(
+                (self.max_prefix_roots,), -1, dtype=torch.int32, device=self.device
+            )
+            self.prefix_root_ctrl: Optional[torch.Tensor] = torch.zeros(
+                (self.max_prefix_roots, PROOT_CTRL_STRIDE), dtype=torch.int32, device=self.device
+            )
+            if self.enable_mu_centering:
+                self.prefix_root_mu: Optional[torch.Tensor] = torch.zeros(
+                    (self.max_prefix_roots, H_kv, HEAD_DIM), dtype=torch.float32, device=self.device
+                )
+            else:
+                self.prefix_root_mu = None
+            if self.enable_bf16_window:
+                self.prefix_root_sink_k: Optional[torch.Tensor] = torch.empty(
+                    (self.max_prefix_roots, SINK_TOKENS, H_kv, HEAD_DIM), dtype=torch.bfloat16, device=self.device
+                )
+                self.prefix_root_sink_v: Optional[torch.Tensor] = torch.empty(
+                    (self.max_prefix_roots, SINK_TOKENS, H_kv, HEAD_DIM), dtype=torch.bfloat16, device=self.device
+                )
+            else:
+                self.prefix_root_sink_k = self.prefix_root_sink_v = None
+        else:
+            self.prefix_root_tag = None
+            self.prefix_root_ctrl = None
+            self.prefix_root_mu = None
+            self.prefix_root_sink_k = None
+            self.prefix_root_sink_v = None
+
         self.err_flag = torch.zeros((1,), dtype=torch.int32, device=self.device)
 
     def side_state_nbytes(self) -> int:
@@ -613,6 +668,22 @@ class E8KVCacheSideState:
                 tot += int(t.numel() * t.element_size())
         return tot
 
+    def prefix_root_nbytes(self) -> int:
+        tot = 0
+        for t in (
+            self.prefix_root_tag,
+            self.prefix_root_ctrl,
+            self.prefix_root_mu,
+            self.prefix_root_sink_k,
+            self.prefix_root_sink_v,
+        ):
+            if t is not None:
+                tot += int(t.numel() * t.element_size())
+        return tot
+
+    def total_side_state_nbytes(self) -> int:
+        return self.side_state_nbytes() + self.prefix_root_nbytes()
+
     def reset_side_state(self) -> None:
         self.ctrl.zero_()
         self.ctrl[:, CTRL_RING_LO] = -1
@@ -620,7 +691,21 @@ class E8KVCacheSideState:
         self.ctrl[:, CTRL_OWNED_B0] = -1
         if self.mu_buf is not None:
             self.mu_buf.zero_()
+        if self.prefix_root_tag is not None:
+            self.prefix_root_tag.fill_(-1)
+        if self.prefix_root_ctrl is not None:
+            self.prefix_root_ctrl.zero_()
+        if self.prefix_root_mu is not None:
+            self.prefix_root_mu.zero_()
         self.err_flag.zero_()
+
+    def invalidate_prefix_root(self, b0: int) -> None:
+        if self.max_prefix_roots > 0 and self.prefix_root_tag is not None and b0 >= 0:
+            r_idx = int(b0) % self.max_prefix_roots
+            if int(self.prefix_root_tag[r_idx].item()) == int(b0):
+                self.prefix_root_tag[r_idx] = -1
+                if self.prefix_root_ctrl is not None:
+                    self.prefix_root_ctrl[r_idx, PROOT_FLAGS] = 0
 
     def invalidate_slot(self, req_slot: int) -> None:
         if 0 <= req_slot < self.max_reqs:
@@ -830,6 +915,7 @@ def e8_kv_update_ctrl_and_mu(
     state: E8KVCacheSideState,
     slot_mapping: Optional[torch.Tensor] = None,
     block_tables: Optional[torch.Tensor] = None,
+    block_size: int = MU_END_POS,
 ) -> None:
     num_seqs = int(seq_lens.shape[0])
     if num_seqs <= 0:
@@ -837,6 +923,7 @@ def e8_kv_update_ctrl_and_mu(
     lib, _ = compile_e8_kv_lib()
     stream = int(torch.cuda.current_stream(K_in.device).cuda_stream)
     max_blk = int(block_tables.shape[1]) if block_tables is not None else 0
+    eff_roots = state.max_prefix_roots if (int(block_size) >= MU_END_POS and max_blk > 0) else 0
     lib.e8_kv_update_ctrl_and_mu_launch(
         _ptr(K_in),
         _ptr(slot_mapping),
@@ -850,8 +937,16 @@ def e8_kv_update_ctrl_and_mu(
         state.max_reqs,
         state.H_kv,
         1 if state.enable_mu_centering else 0,
+        eff_roots,
         _ptr(state.mu_buf),
         _ptr(state.ctrl),
+        _ptr(state.bf16_sink_k),
+        _ptr(state.bf16_sink_v),
+        _ptr(state.prefix_root_mu if eff_roots > 0 else None),
+        _ptr(state.prefix_root_sink_k if eff_roots > 0 else None),
+        _ptr(state.prefix_root_sink_v if eff_roots > 0 else None),
+        _ptr(state.prefix_root_ctrl if eff_roots > 0 else None),
+        _ptr(state.prefix_root_tag if eff_roots > 0 else None),
         stream,
     )
 
@@ -874,6 +969,7 @@ def e8_kv_store(
         return
     assert block_size % BLOCK_SIZE == 0 and block_size >= BLOCK_SIZE
     sub_per_blk = block_size // BLOCK_SIZE
+    eff_roots = state.max_prefix_roots if int(block_size) >= MU_END_POS else 0
     lib, _ = compile_e8_kv_lib()
     stream = int(torch.cuda.current_stream(K_in.device).cuda_stream)
     lib.e8_kv_store_launch(
@@ -898,10 +994,14 @@ def e8_kv_store(
         _ptr(state.bf16_sink_v),
         _ptr(state.bf16_recent_k),
         _ptr(state.bf16_recent_v),
+        _ptr(state.prefix_root_sink_k if eff_roots > 0 else None),
+        _ptr(state.prefix_root_sink_v if eff_roots > 0 else None),
+        _ptr(state.prefix_root_tag if eff_roots > 0 else None),
         num_tokens,
         state.H_kv,
         int(sub_per_blk),
         state.max_reqs,
+        eff_roots,
         state.center_start_pos,
         int(lsq_iters),
         stream,

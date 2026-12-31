@@ -44,6 +44,31 @@ from .ops_e8 import (
 SCALE4_CU_PATH = CSRC_DIR / "subfp4_e8_scale4_sm120.cu"
 Q8_NVFP4_CU_PATH = CSRC_DIR / "subfp4_q8_nvfp4_sm120.cu"
 E8_LUT_CUH_PATH = CSRC_DIR / "e8_lut_const.cuh"
+FP4_COMPAT_CUH_PATH = CSRC_DIR / "subfp4_fp4_compat.cuh"
+
+
+def _detect_sm_arch(
+    device: Optional[int] = None,
+    *,
+    capability: Optional[Tuple[int, int]] = None,
+) -> str:
+    """
+    Detect CUDA compile target for Muse v5 (`subfp4_e8_scale4_sm120.cu` & `subfp4_q8_nvfp4_sm120.cu`):
+      - Ampere / Ada / Hopper (`sm_80`, `sm_86`, `sm_89`, `sm_90`): plain `f"{major}{minor}"` (default W2A16).
+      - Blackwell (`sm_100a`, `sm_103a`, `sm_120a`, DGX Spark `sm_121a`): exact `f"{major}{minor}a"`.
+    """
+    if capability is not None:
+        major, minor = int(capability[0]), int(capability[1])
+    else:
+        dev = torch.cuda.current_device() if device is None else int(device)
+        major, minor = torch.cuda.get_device_capability(dev)
+    if major < 8:
+        raise RuntimeError(
+            f"SubFP4 scale4/Q8/NVFP4 kernels require NVIDIA Ampere or newer (sm_80+), got sm_{major}{minor}"
+        )
+    if major >= 12 or major == 10:
+        return f"{major}{minor}a"
+    return f"{major}{minor}"
 
 DEFAULT_SCALE4_LEVELS: Tuple[float, float, float, float] = (0.8125, 0.9375, 1.1250, 1.2500)
 NVFP4_E2M1_LUT: Tuple[float, ...] = (
@@ -109,8 +134,9 @@ def _compile_cu_cached(
     if not cu_path.is_file():
         raise FileNotFoundError(f"Missing packaged CUDA source: {cu_path}")
     deps: List[Path] = [cu_path]
-    if E8_LUT_CUH_PATH.is_file():
-        deps.append(E8_LUT_CUH_PATH)
+    for hdr in (E8_LUT_CUH_PATH, FP4_COMPAT_CUH_PATH):
+        if hdr.is_file():
+            deps.append(hdr)
 
     compile_flags = ["-O3", f"-I{CSRC_DIR}"]
     if verbose_ptxas:
@@ -303,9 +329,8 @@ class MuseV5Runtime:
         self.device_idx = int(device_idx)
         self.device = torch.device("cuda", self.device_idx)
         major, minor = torch.cuda.get_device_capability(self.device_idx)
-        if major < 12:
-            raise RuntimeError(f"Muse v5 sm_120a kernels require Blackwell sm_120a, got sm_{major}{minor}")
-        self.arch = "120a"
+        self.arch = _detect_sm_arch(self.device_idx, capability=(major, minor))
+        self.supports_w2a8 = major >= 12
         self.num_sms = int(torch.cuda.get_device_properties(self.device_idx).multi_processor_count)
 
         self.lib_s4, self.ptxas_s4 = _compile_cu_cached(
@@ -587,6 +612,10 @@ def _e8_scale4_gemm_w2a8_op(
     sk: int = 0,
 ) -> torch.Tensor:
     rt = MuseV5Runtime.get()
+    if not rt.supports_w2a8:
+        return _e8_scale4_gemm_w2a16_op(
+            x, w_packed, scales_idx4, alpha_row, lv0, lv1, lv2, lv3, apply_rht128, rht_signs
+        )
     orig_shape = x.shape
     K = int(orig_shape[-1])
     N = int(alpha_row.shape[0])

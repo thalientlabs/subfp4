@@ -21,11 +21,11 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
-#include <cuda_fp8.h>
-#include <cuda_fp4.h>
 #include <stdint.h>
 #include <string.h>
 #include <type_traits>
+
+#include "subfp4_fp4_compat.cuh"
 
 namespace q8nvfp4 {
 
@@ -33,16 +33,11 @@ __device__ __forceinline__ __nv_bfloat162 u32_to_bf162(uint32_t u) { __nv_bfloat
 __device__ __forceinline__ __half2 u32_to_h2(uint32_t u) { __half2 h; memcpy(&h, &u, 4); return h; }
 
 __device__ __forceinline__ __half2 e2m1x2_to_h2_hw(uint32_t byte8) {
-    __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(byte8 & 0xFFu), __NV_E2M1);
-    __half2 h;
-    memcpy(&h, &hr, 4);
-    return h;
+    return subfp4_compat::e2m1x2_to_half2(byte8);
 }
 
 __device__ __forceinline__ float ue4m3_byte_to_float(uint8_t b) {
-    __nv_fp8_storage_t s = static_cast<__nv_fp8_storage_t>(b & 0x7Fu);
-    __half_raw hr = __nv_cvt_fp8_to_halfraw(s, __NV_E4M3);
-    return __half2float(__half(hr));
+    return subfp4_compat::ue4m3_to_float(b);
 }
 
 // =============================================================================

@@ -43,7 +43,7 @@ def _find_cutlass_include() -> str:
 
 def _compile_v3_cached(arch: str, verbose_ptxas: bool = False) -> Tuple[ctypes.CDLL, str]:
     cu_path = CSRC_DIR / "subfp4_moe_v3_streamk.cu"
-    is_sm120 = arch.startswith("120")
+    is_sm120 = arch.startswith("12")
     if is_sm120:
         extra_flags = ["-DSUBFP4_ARCH_SM120"]
     else:
@@ -134,15 +134,13 @@ class SubFP4MoEV3Runtime:
     def __init__(self, verbose_ptxas: bool = False) -> None:
         major, minor = torch.cuda.get_device_capability(0)
         if major >= 12:
-            self.arch = "120a"
-        elif major == 10 and minor >= 3:
-            self.arch = "103a"
+            self.arch = f"{major}{minor}a"
         elif major == 10:
-            self.arch = "100a"
+            self.arch = f"{major}{minor}a"
         else:
-            raise RuntimeError(f"SubFP4 v0.3 requires Blackwell (sm_120a / sm_103a), got sm_{major}{minor}")
+            raise RuntimeError(f"SubFP4 v0.3 requires Blackwell (sm_100a / sm_103a / sm_120a / sm_121a), got sm_{major}{minor}")
 
-        self.is_sm120 = self.arch.startswith("120")
+        self.is_sm120 = self.arch.startswith("12")
         self.is_sm103 = self.arch.startswith("103")
         self.num_sms = int(torch.cuda.get_device_properties(0).multi_processor_count)
         self.num_clusters = self.num_sms // 2
