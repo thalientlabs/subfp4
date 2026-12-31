@@ -19,7 +19,7 @@ All notable changes to `subfp4` are documented in this file.
 ### Verified (live `1× RTX PRO 6000`, `vLLM 0.36.0`, text-only)
 - **Live `250K` (`262,144`):** `9.85 GiB` (`9.22 GiB` smi) active peak @ `74.34 tok/s` (`97.8 s` TTFT, `4,867 mJ/tok`) with `e8_k4v2`; `9.70 GiB` (`9.08 GiB` smi) @ `64.22 tok/s` (`100.1 s` TTFT) with `e8_k2v2_qjl`; `7/7` API, `12/12` native OpenAI tools, `3/3` NIAH on both.
 - **Live `1M` (`1,048,576`, zero truncation):** `13.55 GiB` (`12.93 GiB` smi) active peak @ `67.36 tok/s` (`627.6 s` TTFT) with `e8_k4v2`; `12.90 GiB` (`12.28 GiB` smi) @ `56.71 tok/s` (`626.0 s` TTFT) with `e8_k2v2_qjl`; `1M` Passkey NIAH PASS on both.
-- **Live fused quality (`e8_k4v2`, `T=0.0`, `reasoning_effort="medium"`):** `80.44% ± 2.11%` (`323/408`: GPQA Diamond `81.31%`, AIME 24/25 `86.67%`, LiveCodeBench v6 `73.33%`) — `+10.85 pp` (`p = 1.25e-5`) over `v0.6.2` (`69.58%`); `14/18` (`77.8%`) on `64K/128K/250K` `RULER-18` (statistically indistinguishable from dense BF16 `15/18`, `p = 1.0`).
+- **Live fused quality (`e8_k4v2`, `T=0.0`, `reasoning_effort="medium"`):** `80.44% ± 2.11%` (`323/408`: GPQA Diamond `81.31%`, AIME 24/25 `86.67%`, LiveCodeBench v6 `73.33%`) — `+10.85 pp` (`p = 1.25e-5`) over `v0.6.2` (`69.58%`); `14/18` (`77.8%`) on `64K/128K/250K` `RULER-18` (1 task below dense BF16 `15/18`, `p = 1.0`, `N = 18` unresolved; trailing `Ora`/`ISTA` `17/18` and `NVFP4`/`UD-IQ2_XXS` `18/18`).
 
 ## [0.6.2] — 2026-12-29
 
