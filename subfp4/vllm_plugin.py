@@ -3037,16 +3037,22 @@ class SubFP4MuseV5NVFP4R64LMHeadMethod(UnquantizedEmbeddingMethod):
 #     + `e8_res24` + `q8_0` + `e8_hot_nvfp4_r64` compact `lm_head`)
 # =============================================================================
 _MIXED_PACK_COUNTER = 0
+_MIXED_FUSED2_COUNT = 0
+_MIXED_FUSED2_DISTINCT_COUNT = 0
+_MIXED_FUSED2_SHARD_IDS_SEEN: set[str] = set()
 
 
-def _prewarm_mixed_runtime(max_k: int) -> None:
+def _prewarm_mixed_runtime(max_k: int, use_w2a8: bool = False) -> None:
     rt = SubFP4MixedRuntime.get()
     k_warm = max(6656, int(max_k))
     rt.ensure_f16_scratch("x_f16", 16, k_warm)
-    rt.ensure_bf16_scratch("x_rot_bf16", 16 * k_warm)
+    rt.ensure_bf16_scratch("x_rot_bf16", (16 if use_w2a8 else 64) * k_warm)
     rt.ensure_f32_scratch("tok_scales", 16)
-    rt.ensure_mxfp8_scratch(512, k_warm)
     rt.ensure_sk_scratch(16384 * 4 * 4, 4096)
+    if use_w2a8:
+        rt.ensure_mxfp8_scratch(512, k_warm)
+    else:
+        rt.ensure_bf16_scratch("w_dequant_bf16", 16 * 1024 * 1024)
 
 
 def _make_partitioned_2d_fallback_loader(
@@ -3161,10 +3167,12 @@ class SubFP4E8Table16LinearMethod(LinearMethodBase):
                 param.data.copy_(src.reshape(4, 4))
             elif loaded_shard_id is not None:
                 sid = _resolve_shard_slot(loaded_shard_id, n_parts)
+                _MIXED_FUSED2_SHARD_IDS_SEEN.add(f"{loaded_shard_id}->{sid}")
                 param.data[sid].copy_(src.reshape(4, 4))
             elif src.ndim == 3 and int(src.shape[0]) == n_parts:
                 param.data.copy_(src.reshape(n_parts, 4, 4))
             else:
+                _MIXED_FUSED2_SHARD_IDS_SEEN.add("None")
                 tbl = src.reshape(4, 4)
                 for i in range(n_parts):
                     param.data[i].copy_(tbl)
@@ -3208,28 +3216,41 @@ class SubFP4E8Table16LinearMethod(LinearMethodBase):
         layer.s7_t_words_list = t_words_list
         layer.s7_partition_sizes = part_sizes
 
-        global _MIXED_PACK_COUNTER
+        global _MIXED_PACK_COUNTER, _MIXED_FUSED2_COUNT, _MIXED_FUSED2_DISTINCT_COUNT
+        if n_parts == 2:
+            _MIXED_FUSED2_COUNT += 1
+            is_dist = t_words_list[0] != t_words_list[1]
+            if is_dist:
+                _MIXED_FUSED2_DISTINCT_COUNT += 1
+            if _MIXED_FUSED2_COUNT in (1, 52) or (is_dist and _MIXED_FUSED2_DISTINCT_COUNT == 1):
+                print(
+                    f"[subfp4 e8_table16 fused2] count={_MIXED_FUSED2_COUNT} distinct_so_far={_MIXED_FUSED2_DISTINCT_COUNT} "
+                    f"part_sizes={part_sizes} distinct={is_dist} shards_seen={sorted(_MIXED_FUSED2_SHARD_IDS_SEEN)} "
+                    f"t0=0x{t_words_list[0][0]:08x} t1=0x{t_words_list[1][0]:08x}",
+                    flush=True,
+                )
         _MIXED_PACK_COUNTER += 1
         if (_MIXED_PACK_COUNTER % 24) == 0:
             torch.cuda.empty_cache()
-        _prewarm_mixed_runtime(int(getattr(layer, "s7_input_size", 6656)))
+        _prewarm_mixed_runtime(int(getattr(layer, "s7_input_size", 6656)), use_w2a8=self.quant_config.mixed_v2_w2a8)
 
     def apply(self, layer: nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
         part_sizes = layer.s7_partition_sizes
         t_words_list = layer.s7_t_words_list
         rht_signs = getattr(layer, "s7_rht_signs", None)
+        use_a8 = self.quant_config.mixed_v2_w2a8
         if len(part_sizes) == 1:
             out = e8_table16_gemm(
                 x, layer.s7_weight, layer.s7_scales_idx4, layer.s7_alpha_row,
                 t_words_list[0], apply_rht128=self.quant_config.apply_rht128,
-                rht_signs=rht_signs,
+                rht_signs=rht_signs, use_w2a8=use_a8,
             )
         elif len(part_sizes) == 2:
             out = e8_table16_fused2_gemm(
                 x, layer.s7_weight, layer.s7_scales_idx4, layer.s7_alpha_row,
                 part_sizes[0], t_words_list[0], t_words_list[1],
                 apply_rht128=self.quant_config.apply_rht128,
-                rht_signs=rht_signs,
+                rht_signs=rht_signs, use_w2a8=use_a8,
             )
         else:
             outs = []
@@ -3245,6 +3266,7 @@ class SubFP4E8Table16LinearMethod(LinearMethodBase):
                         tw,
                         apply_rht128=self.quant_config.apply_rht128,
                         rht_signs=rht_signs,
+                        use_w2a8=use_a8,
                     )
                 )
                 off_n += sz
@@ -3362,13 +3384,14 @@ class SubFP4TrellisL14LinearMethod(LinearMethodBase):
         _MIXED_PACK_COUNTER += 1
         if (_MIXED_PACK_COUNTER % 24) == 0:
             torch.cuda.empty_cache()
-        _prewarm_mixed_runtime(int(getattr(layer, "s7_input_size", 6656)))
+        _prewarm_mixed_runtime(int(getattr(layer, "s7_input_size", 6656)), use_w2a8=self.quant_config.mixed_v2_w2a8)
 
     def apply(self, layer: nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
         out = trellis_l14_gemm(
             x, layer.s7_trellis_weight, layer.s7_alpha_row,
             apply_rht128=self.quant_config.apply_rht128,
             rht_signs=getattr(layer, "s7_rht_signs", None),
+            use_w2a8=self.quant_config.mixed_v2_w2a8,
         )
         if bias is not None:
             out = out + bias
@@ -3467,7 +3490,7 @@ class SubFP4E8Res24LinearMethod(LinearMethodBase):
 
         layer.register_buffer("s7_weight", packed["weight"])
         layer.register_buffer("s7_scales_idx4", packed["scales_idx4"])
-        layer.register_buffer("s7_res8_weight", packed["res8_packed"])
+        layer.register_buffer("s7_res8_weight", packed["res8_weight"])
         layer.register_buffer("s7_alpha_row", packed["alpha_row"])
         layer.register_buffer("s7_beta_row", packed["beta_row"])
         layer.register_buffer("s7_rht_signs", rht_signs)
@@ -3477,7 +3500,7 @@ class SubFP4E8Res24LinearMethod(LinearMethodBase):
         _MIXED_PACK_COUNTER += 1
         if (_MIXED_PACK_COUNTER % 24) == 0:
             torch.cuda.empty_cache()
-        _prewarm_mixed_runtime(int(getattr(layer, "s7_input_size", 6656)))
+        _prewarm_mixed_runtime(int(getattr(layer, "s7_input_size", 6656)), use_w2a8=self.quant_config.mixed_v2_w2a8)
 
     def apply(self, layer: nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
         out = e8_res24_gemm(
@@ -3490,6 +3513,7 @@ class SubFP4E8Res24LinearMethod(LinearMethodBase):
             levels=layer.s7_levels,
             apply_rht128=self.quant_config.apply_rht128,
             rht_signs=getattr(layer, "s7_rht_signs", None),
+            use_w2a8=self.quant_config.mixed_v2_w2a8,
         )
         if bias is not None:
             out = out + bias
@@ -3654,7 +3678,7 @@ class SubFP4MixedQKVLinearMethod(LinearMethodBase):
         layer.register_buffer("s7_q_scales_idx4", packed["scales_idx4"])
         layer.register_buffer("s7_q_alpha_row", packed["alpha_row"])
         if q_codec == "e8_res24":
-            layer.register_buffer("s7_q_res8_weight", packed["res8_packed"])
+            layer.register_buffer("s7_q_res8_weight", packed["res8_weight"])
             layer.register_buffer("s7_q_beta_row", packed["beta_row"])
         layer.register_buffer("s7_q_rht_signs", rht_signs)
         layer.register_buffer("s7_kv_q8_weight", kv_w)
@@ -3664,9 +3688,10 @@ class SubFP4MixedQKVLinearMethod(LinearMethodBase):
         _MIXED_PACK_COUNTER += 1
         if (_MIXED_PACK_COUNTER % 24) == 0:
             torch.cuda.empty_cache()
-        _prewarm_mixed_runtime(int(getattr(layer, "s7_input_size", 6656)))
+        _prewarm_mixed_runtime(int(getattr(layer, "s7_input_size", 6656)), use_w2a8=self.quant_config.mixed_v2_w2a8)
 
     def apply(self, layer: nn.Module, x: torch.Tensor, bias: Optional[torch.Tensor] = None) -> torch.Tensor:
+        use_a8 = self.quant_config.mixed_v2_w2a8
         if layer.s7_q_codec == "e8_table16":
             y_q = e8_table16_gemm(
                 x,
@@ -3676,6 +3701,7 @@ class SubFP4MixedQKVLinearMethod(LinearMethodBase):
                 layer.s7_q_t_words,
                 apply_rht128=self.quant_config.apply_rht128,
                 rht_signs=getattr(layer, "s7_q_rht_signs", None),
+                use_w2a8=use_a8,
             )
         else:
             y_q = e8_res24_gemm(
@@ -3688,6 +3714,7 @@ class SubFP4MixedQKVLinearMethod(LinearMethodBase):
                 levels=layer.s7_levels,
                 apply_rht128=self.quant_config.apply_rht128,
                 rht_signs=getattr(layer, "s7_q_rht_signs", None),
+                use_w2a8=use_a8,
             )
         y_kv = q8_0_linear(x, layer.s7_kv_q8_weight, layer.s7_kv_q8_scales)
         out = torch.cat((y_q, y_kv), dim=-1)
@@ -4050,6 +4077,9 @@ class SubFP4Config(QuantizationConfig):
         self.e8_w2a16 = _env_flag(("SUBFP4_E8_W2A16",), default=False)
         self.e8_w2a8 = (not self.e8_w2a16) and _env_flag(("SUBFP4_E8_W2A8",), default=False)
         self.muse_v5_w2a8 = _env_flag(("MUSE_V5_W2A8", "SUBFP4_E8_W2A8"), default=False)
+        self.mixed_v2_w2a8 = (not _env_flag(("SUBFP4_MIXED_W2A16", "SUBFP4_E8_W2A16"), default=False)) and _env_flag(
+            ("SUBFP4_MIXED_W2A8", "SUBFP4_E8_W2A8"), default=False
+        )
         self.direct_cpu_embed = _env_flag(
             ("SUBFP4_CPU_EMBED", "MUSE_V5_DIRECT_CPU_EMBED"), default=is_muse_compact
         )
@@ -6164,9 +6194,9 @@ def _ensure_loaded_model_patches() -> None:
 def _subfp4_runtime_compile_tag() -> str:
     """Deterministic tag for graph-altering SubFP4 runtime flags so vLLM AOT caches never collide across modes."""
     parts: List[str] = []
-    if _env_flag(("SUBFP4_E8_W2A16",), default=False):
+    if _env_flag(("SUBFP4_E8_W2A16", "SUBFP4_MIXED_W2A16"), default=False):
         parts.append("w2a16")
-    elif _env_flag(("SUBFP4_E8_W2A8", "MUSE_V5_W2A8"), default=False):
+    elif _env_flag(("SUBFP4_E8_W2A8", "MUSE_V5_W2A8", "SUBFP4_MIXED_W2A8"), default=False):
         parts.append("w2a8")
     if _env_flag(("SUBFP4_CPU_EMBED", "GOSS_5090_CPU_EMBED", "MUSE_V5_DIRECT_CPU_EMBED"), default=False):
         parts.append("cpu_embed")

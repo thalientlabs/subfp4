@@ -749,6 +749,54 @@ def e8_res24_dequant_sm120(
     return out
 
 
+def _rht128_bf16_if_needed(
+    rt: SubFP4MixedRuntime,
+    x2d: torch.Tensor,
+    apply_rht128: bool,
+    rs_ptr: int,
+    st: int,
+) -> torch.Tensor:
+    if not apply_rht128:
+        return x2d
+    B, K = int(x2d.shape[0]), int(x2d.shape[1])
+    need = B * K
+    buf = rt._bufs.get("x_rot_bf16")
+    if buf is not None and buf.numel() >= need:
+        x_rot = buf[:need].view(B, K)
+    elif B <= 64:
+        x_rot = rt.ensure_bf16_scratch("x_rot_bf16", need)[:need].view(B, K)
+    else:
+        x_rot = torch.empty((B, K), dtype=torch.bfloat16, device=x2d.device)
+    rt.lib.subfp4_mixed_rht128_bf16(x2d.data_ptr(), rs_ptr, x_rot.data_ptr(), B, K, st)
+    return x_rot
+
+
+def _tiled_w2a16_chunk_rows(N: int, K: int, max_chunk_elems: int = 16 * 1024 * 1024) -> int:
+    return min(N, max(64, ((max_chunk_elems // K) // 64) * 64))
+
+
+def _tiled_w2a16_mm_chunked_b(
+    rt: SubFP4MixedRuntime,
+    x2d: torch.Tensor,
+    apply_rht128: bool,
+    rs_ptr: int,
+    st: int,
+    N: int,
+    out: torch.Tensor,
+    dequant_and_mm_fn: Any,
+    b_chunk: int = 2048,
+) -> None:
+    B = int(x2d.shape[0])
+    if B <= b_chunk:
+        x_rot = _rht128_bf16_if_needed(rt, x2d, apply_rht128, rs_ptr, st)
+        dequant_and_mm_fn(x_rot, out)
+        return
+    for b0 in range(0, B, b_chunk):
+        b1 = min(B, b0 + b_chunk)
+        x_rot = _rht128_bf16_if_needed(rt, x2d[b0:b1], apply_rht128, rs_ptr, st)
+        dequant_and_mm_fn(x_rot, out[b0:b1])
+
+
 # =============================================================================
 # `torch.library.custom_op` Registrations (100% CUDA-Graph & `torch.compile` Safe)
 # =============================================================================
@@ -765,6 +813,7 @@ def _e8_table16_gemm_op(
     apply_rht128: bool = True,
     rht_signs: Optional[torch.Tensor] = None,
     w2a8_min_b: int = 17,
+    use_w2a8: bool = False,
 ) -> torch.Tensor:
     rt = SubFP4MixedRuntime.get()
     orig_shape = x.shape
@@ -795,6 +844,29 @@ def _e8_table16_gemm_op(
         )
         return out.view(*orig_shape[:-1], N)
 
+    if not use_w2a8:
+        n_chunk = _tiled_w2a16_chunk_rows(N, K)
+        dq_buf = rt.ensure_bf16_scratch("w_dequant_bf16", n_chunk * K)
+
+        def _mm_fn(x_rot: torch.Tensor, y_slice: torch.Tensor) -> None:
+            for n0 in range(0, N, n_chunk):
+                n1 = min(N, n0 + n_chunk)
+                nc = n1 - n0
+                nt0, nt1 = n0 // 64, n1 // 64
+                w_tile = dq_buf[: nc * K].view(nc, K)
+                rt.lib.subfp4_e8_table16_dequant_bf16(
+                    w_packed[nt0:nt1].data_ptr(), scales_idx4[nt0:nt1].data_ptr(), alpha_row[n0:n1].data_ptr(),
+                    int(t0) & 0xFFFFFFFF, int(t1) & 0xFFFFFFFF, int(t2) & 0xFFFFFFFF, int(t3) & 0xFFFFFFFF,
+                    w_tile.data_ptr(), nc, K, st,
+                )
+                if n0 == 0 and n1 == N:
+                    torch.mm(x_rot, w_tile.t(), out=y_slice)
+                else:
+                    torch.mm(x_rot, w_tile.t(), out=y_slice[:, n0:n1])
+
+        _tiled_w2a16_mm_chunked_b(rt, x2d, apply_rht128, rs_ptr, st, N, out, _mm_fn)
+        return out.view(*orig_shape[:-1], N)
+
     b_tile, split_k = _choose_a8_tile_and_sk(rt, B, N, K)
     xf8, xsf = rt.ensure_mxfp8_scratch(B, K)
     if split_k > 1:
@@ -814,7 +886,7 @@ def _e8_table16_gemm_op(
 
 
 @_e8_table16_gemm_op.register_fake
-def _e8_table16_gemm_fake(x, w_packed, scales_idx4, alpha_row, t0, t1, t2, t3, apply_rht128=True, rht_signs=None, w2a8_min_b=17):
+def _e8_table16_gemm_fake(x, w_packed, scales_idx4, alpha_row, t0, t1, t2, t3, apply_rht128=True, rht_signs=None, w2a8_min_b=17, use_w2a8=False):
     return torch.empty((*x.shape[:-1], alpha_row.shape[0]), dtype=torch.bfloat16, device=x.device)
 
 
@@ -827,11 +899,12 @@ def e8_table16_gemm(
     apply_rht128: bool = True,
     rht_signs: Optional[torch.Tensor] = None,
     w2a8_min_b: int = 17,
+    use_w2a8: bool = False,
 ) -> torch.Tensor:
     return torch.ops.subfp4.e8_table16_gemm(
         x, w_packed, scales_idx4, alpha_row,
         int(t_words[0]), int(t_words[1]), int(t_words[2]), int(t_words[3]),
-        apply_rht128, rht_signs, int(w2a8_min_b),
+        apply_rht128, rht_signs, int(w2a8_min_b), bool(use_w2a8),
     )
 
 
@@ -847,10 +920,11 @@ def _e8_table16_fused2_gemm_op(
     apply_rht128: bool = True,
     rht_signs: Optional[torch.Tensor] = None,
     w2a8_min_b: int = 17,
+    use_w2a8: bool = False,
 ) -> torch.Tensor:
     """
     Fused 2-partition `e8_table16` linear (e.g., `mlp.gate_up_proj`) where both partitions share
-    one activation transform (`RHT_128` + `FP16`/`MXFP8`) and write directly into `[B, N]` with
+    one activation transform (`RHT_128` + `FP16`/`BF16`/`MXFP8`) and write directly into `[B, N]` with
     distinct per-partition 16-byte E4M3 magnitude tables (zero concat/copy overhead).
     """
     rt = SubFP4MixedRuntime.get()
@@ -890,6 +964,30 @@ def _e8_table16_fused2_gemm_op(
             )
         return out.view(*orig_shape[:-1], N)
 
+    if not use_w2a8:
+        n_chunk = _tiled_w2a16_chunk_rows(max(int(n0), n1), K)
+        dq_buf = rt.ensure_bf16_scratch("w_dequant_bf16", n_chunk * K)
+
+        def _mm_fn(x_rot: torch.Tensor, y_slice: torch.Tensor) -> None:
+            for p_w, p_s, p_a, p_n, col_off, tw in (
+                (w_packed[:nt0], scales_idx4[:nt0], alpha_row[:n0], int(n0), 0, (t0_a, t1_a, t2_a, t3_a)),
+                (w_packed[nt0:], scales_idx4[nt0:], alpha_row[n0:], n1, int(n0), (t0_b, t1_b, t2_b, t3_b)),
+            ):
+                for r0 in range(0, p_n, n_chunk):
+                    r1 = min(p_n, r0 + n_chunk)
+                    nc = r1 - r0
+                    rt0, rt1 = r0 // 64, r1 // 64
+                    w_tile = dq_buf[: nc * K].view(nc, K)
+                    rt.lib.subfp4_e8_table16_dequant_bf16(
+                        p_w[rt0:rt1].data_ptr(), p_s[rt0:rt1].data_ptr(), p_a[r0:r1].data_ptr(),
+                        int(tw[0]) & 0xFFFFFFFF, int(tw[1]) & 0xFFFFFFFF, int(tw[2]) & 0xFFFFFFFF, int(tw[3]) & 0xFFFFFFFF,
+                        w_tile.data_ptr(), nc, K, st,
+                    )
+                    torch.mm(x_rot, w_tile.t(), out=y_slice[:, col_off + r0 : col_off + r1])
+
+        _tiled_w2a16_mm_chunked_b(rt, x2d, apply_rht128, rs_ptr, st, N, out, _mm_fn)
+        return out.view(*orig_shape[:-1], N)
+
     xf8, xsf = rt.ensure_mxfp8_scratch(B, K)
     rt.lib.subfp4_mixed_quant_mxfp8(x2d.data_ptr(), rs_ptr, xf8.data_ptr(), xsf.data_ptr(), B, K, 1 if apply_rht128 else 0, st)
     for p_w, p_s, p_a, p_n, p_out, tw in (
@@ -916,7 +1014,7 @@ def _e8_table16_fused2_gemm_op(
 def _e8_table16_fused2_gemm_fake(
     x, w_packed, scales_idx4, alpha_row, n0,
     t0_a, t1_a, t2_a, t3_a, t0_b, t1_b, t2_b, t3_b,
-    apply_rht128=True, rht_signs=None, w2a8_min_b=17,
+    apply_rht128=True, rht_signs=None, w2a8_min_b=17, use_w2a8=False,
 ):
     return torch.empty((*x.shape[:-1], alpha_row.shape[0]), dtype=torch.bfloat16, device=x.device)
 
@@ -932,12 +1030,13 @@ def e8_table16_fused2_gemm(
     apply_rht128: bool = True,
     rht_signs: Optional[torch.Tensor] = None,
     w2a8_min_b: int = 17,
+    use_w2a8: bool = False,
 ) -> torch.Tensor:
     return torch.ops.subfp4.e8_table16_fused2_gemm(
         x, w_packed, scales_idx4, alpha_row, int(n0),
         int(t_words_a[0]), int(t_words_a[1]), int(t_words_a[2]), int(t_words_a[3]),
         int(t_words_b[0]), int(t_words_b[1]), int(t_words_b[2]), int(t_words_b[3]),
-        apply_rht128, rht_signs, int(w2a8_min_b),
+        apply_rht128, rht_signs, int(w2a8_min_b), bool(use_w2a8),
     )
 
 
@@ -949,6 +1048,7 @@ def _trellis_l14_gemm_op(
     apply_rht128: bool = True,
     rht_signs: Optional[torch.Tensor] = None,
     w2a8_min_b: int = 17,
+    use_w2a8: bool = False,
 ) -> torch.Tensor:
     rt = SubFP4MixedRuntime.get()
     orig_shape = x.shape
@@ -963,11 +1063,7 @@ def _trellis_l14_gemm_op(
     rs_ptr, _rs_keep = _rht_ptr(apply_rht128, rht_signs, x.device)
 
     if B < w2a8_min_b:
-        if apply_rht128:
-            x_rot = rt.ensure_bf16_scratch("x_rot_bf16", B * K)[: B * K].view(B, K)
-            rt.lib.subfp4_mixed_rht128_bf16(x2d.data_ptr(), rs_ptr, x_rot.data_ptr(), B, K, st)
-        else:
-            x_rot = x2d
+        x_rot = _rht128_bf16_if_needed(rt, x2d, apply_rht128, rs_ptr, st)
         xf16 = rt.ensure_f16_scratch("x_f16", B, K)
         tok_sc = rt.ensure_f32_scratch("tok_scales", max(16, B))
         rt.lib.subfp4_trellis_l14_prepare_f16(x_rot.data_ptr(), xf16.data_ptr(), tok_sc.data_ptr(), B, K, st)
@@ -983,6 +1079,27 @@ def _trellis_l14_gemm_op(
             rt.tile_counters.data_ptr() if gemv_sk > 1 else 0,
             B, N, K, gemv_sk, st,
         )
+        return out.view(*orig_shape[:-1], N)
+
+    if not use_w2a8:
+        n_chunk = _tiled_w2a16_chunk_rows(N, K)
+        dq_buf = rt.ensure_bf16_scratch("w_dequant_bf16", n_chunk * K)
+
+        def _mm_fn(x_rot: torch.Tensor, y_slice: torch.Tensor) -> None:
+            for n0 in range(0, N, n_chunk):
+                n1 = min(N, n0 + n_chunk)
+                nc = n1 - n0
+                nt0, nt1 = n0 // 64, n1 // 64
+                w_tile = dq_buf[: nc * K].view(nc, K)
+                rt.lib.subfp4_trellis_l14_dequant_bf16(
+                    w_trellis[nt0:nt1].data_ptr(), alpha_row[n0:n1].data_ptr(), w_tile.data_ptr(), nc, K, st
+                )
+                if n0 == 0 and n1 == N:
+                    torch.mm(x_rot, w_tile.t(), out=y_slice)
+                else:
+                    torch.mm(x_rot, w_tile.t(), out=y_slice[:, n0:n1])
+
+        _tiled_w2a16_mm_chunked_b(rt, x2d, apply_rht128, rs_ptr, st, N, out, _mm_fn)
         return out.view(*orig_shape[:-1], N)
 
     b_tile, split_k = _choose_a8_tile_and_sk(rt, B, N, K)
@@ -1003,7 +1120,7 @@ def _trellis_l14_gemm_op(
 
 
 @_trellis_l14_gemm_op.register_fake
-def _trellis_l14_gemm_fake(x, w_trellis, alpha_row, apply_rht128=True, rht_signs=None, w2a8_min_b=17):
+def _trellis_l14_gemm_fake(x, w_trellis, alpha_row, apply_rht128=True, rht_signs=None, w2a8_min_b=17, use_w2a8=False):
     return torch.empty((*x.shape[:-1], alpha_row.shape[0]), dtype=torch.bfloat16, device=x.device)
 
 
@@ -1014,8 +1131,9 @@ def trellis_l14_gemm(
     apply_rht128: bool = True,
     rht_signs: Optional[torch.Tensor] = None,
     w2a8_min_b: int = 17,
+    use_w2a8: bool = False,
 ) -> torch.Tensor:
-    return torch.ops.subfp4.trellis_l14_gemm(x, w_trellis, alpha_row, apply_rht128, rht_signs, int(w2a8_min_b))
+    return torch.ops.subfp4.trellis_l14_gemm(x, w_trellis, alpha_row, apply_rht128, rht_signs, int(w2a8_min_b), bool(use_w2a8))
 
 
 @torch.library.custom_op("subfp4::e8_res24_gemm", mutates_args=())
@@ -1033,6 +1151,7 @@ def _e8_res24_gemm_op(
     apply_rht128: bool = True,
     rht_signs: Optional[torch.Tensor] = None,
     w2a8_min_b: int = 17,
+    use_w2a8: bool = False,
 ) -> torch.Tensor:
     rt = SubFP4MixedRuntime.get()
     orig_shape = x.shape
@@ -1064,6 +1183,30 @@ def _e8_res24_gemm_op(
         )
         return out.view(*orig_shape[:-1], N)
 
+    if not use_w2a8:
+        n_chunk = _tiled_w2a16_chunk_rows(N, K)
+        dq_buf = rt.ensure_bf16_scratch("w_dequant_bf16", n_chunk * K)
+
+        def _mm_fn(x_rot: torch.Tensor, y_slice: torch.Tensor) -> None:
+            for n0 in range(0, N, n_chunk):
+                n1 = min(N, n0 + n_chunk)
+                nc = n1 - n0
+                nt0, nt1 = n0 // 64, n1 // 64
+                w_tile = dq_buf[: nc * K].view(nc, K)
+                rt.lib.subfp4_e8_res24_dequant_bf16(
+                    w_packed[nt0:nt1].data_ptr(), scales_idx4[nt0:nt1].data_ptr(), res8_packed[nt0:nt1].data_ptr(),
+                    alpha_row[n0:n1].data_ptr(), beta_row[n0:n1].data_ptr(),
+                    float(lv0), float(lv1), float(lv2), float(lv3),
+                    w_tile.data_ptr(), nc, K, st,
+                )
+                if n0 == 0 and n1 == N:
+                    torch.mm(x_rot, w_tile.t(), out=y_slice)
+                else:
+                    torch.mm(x_rot, w_tile.t(), out=y_slice[:, n0:n1])
+
+        _tiled_w2a16_mm_chunked_b(rt, x2d, apply_rht128, rs_ptr, st, N, out, _mm_fn)
+        return out.view(*orig_shape[:-1], N)
+
     b_tile, split_k = _choose_a8_tile_and_sk(rt, B, N, K)
     xf8, xsf = rt.ensure_mxfp8_scratch(B, K)
     if split_k > 1:
@@ -1086,7 +1229,7 @@ def _e8_res24_gemm_op(
 @_e8_res24_gemm_op.register_fake
 def _e8_res24_gemm_fake(
     x, w_packed, scales_idx4, res8_packed, alpha_row, beta_row,
-    lv0, lv1, lv2, lv3, apply_rht128=True, rht_signs=None, w2a8_min_b=17,
+    lv0, lv1, lv2, lv3, apply_rht128=True, rht_signs=None, w2a8_min_b=17, use_w2a8=False,
 ):
     return torch.empty((*x.shape[:-1], alpha_row.shape[0]), dtype=torch.bfloat16, device=x.device)
 
@@ -1102,11 +1245,12 @@ def e8_res24_gemm(
     apply_rht128: bool = True,
     rht_signs: Optional[torch.Tensor] = None,
     w2a8_min_b: int = 17,
+    use_w2a8: bool = False,
 ) -> torch.Tensor:
     return torch.ops.subfp4.e8_res24_gemm(
         x, w_packed, scales_idx4, res8_packed, alpha_row, beta_row,
         float(levels[0]), float(levels[1]), float(levels[2]), float(levels[3]),
-        apply_rht128, rht_signs, int(w2a8_min_b),
+        apply_rht128, rht_signs, int(w2a8_min_b), bool(use_w2a8),
     )
 
 

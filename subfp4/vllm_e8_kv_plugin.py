@@ -88,6 +88,11 @@ class E8KVRequestSlotManager:
 
     def bind_batch(self, active_req_ids: List[str]) -> None:
         self._hook_hits += 1
+        if self._hook_hits == 1:
+            print(
+                f"[SubFP4 E8-KV] E8KVRequestSlotManager hook active (hook_hits=1, max_reqs={self.max_reqs}, active={len(active_req_ids)})",
+                flush=True,
+            )
         n = len(active_req_ids)
         if n == 0:
             self._last_num_reqs = 0
@@ -262,6 +267,20 @@ def _patch_runner_slot_binding() -> None:
 
             runner_cls.execute_model = _e8kv_exec_model
 
+    # Re-bind post-reorder `input_batch.req_ids` right after `_prepare_inputs` so decode/prefill
+    # batch reordering never desynchronizes `(req_slot, req_epoch)` from `attn_metadata` rows.
+    orig_prep = getattr(runner_cls, "_prepare_inputs", None)
+    if callable(orig_prep):
+        def _e8kv_prepare_inputs(self: Any, scheduler_output: Any, *args: Any, **kwargs: Any):
+            res = orig_prep(self, scheduler_output, *args, **kwargs)
+            if _SLOT_MGR is not None:
+                rids = _extract_active_req_ids(self, scheduler_output)
+                if rids:
+                    _SLOT_MGR.bind_batch(rids)
+            return res
+
+        runner_cls._prepare_inputs = _e8kv_prepare_inputs
+
     runner_cls._subfp4_e8kv_slot_hooked = True
 
 
@@ -287,6 +306,106 @@ def register_e8_kv_vllm_plugin() -> None:
 
     logger = init_logger(__name__)
     _patch_runner_slot_binding()
+
+    # Automatically disable prefix caching for custom E8-KV dtypes so shared physical blocks never
+    # bypass per-request BF16 sink/recent windows or mix distinct per-request `mu` vectors.
+    # Note: vLLM's `CacheConfig` is a Pydantic dataclass whose compiled validator bypasses
+    # monkey-patched `__post_init__`, so we hook `CacheConfig.__init__`,
+    # `EngineArgs.create_engine_config`, AND `Scheduler.__init__`.
+    def _enforce_e8kv_disable_apc(cache_cfg: Any, src_tag: str) -> None:
+        if cache_cfg is None:
+            return
+        dt_s = str(getattr(cache_cfg, "cache_dtype", "auto"))
+        allow_apc = os.environ.get("SUBFP4_E8_KV_ALLOW_PREFIX_CACHE", "").strip().lower() in (
+            "1", "true", "yes", "on"
+        )
+        if dt_s in E8_KV_DTYPE_SPEC and not allow_apc and getattr(cache_cfg, "enable_prefix_caching", False):
+            cache_cfg.enable_prefix_caching = False
+            msg = (
+                f"[SubFP4 E8-KV] Disabled automatic prefix caching for kv_cache_dtype={dt_s} "
+                f"(via {src_tag}; preserves per-request BF16 sink/recent window and mu-centering; "
+                f"set SUBFP4_E8_KV_ALLOW_PREFIX_CACHE=1 to override)"
+            )
+            logger.info("%s", msg)
+            print(msg, flush=True)
+
+    try:
+        from vllm.config.cache import CacheConfig
+
+        if not getattr(CacheConfig, "_subfp4_e8kv_apc_guarded", False):
+            _orig_cache_init = CacheConfig.__init__
+
+            def _e8kv_cache_init(self: Any, *args: Any, **kwargs: Any) -> None:
+                _orig_cache_init(self, *args, **kwargs)
+                _enforce_e8kv_disable_apc(self, "CacheConfig.__init__")
+
+            CacheConfig.__init__ = _e8kv_cache_init  # type: ignore[method-assign]
+            CacheConfig._subfp4_e8kv_apc_guarded = True  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+    try:
+        from vllm.engine.arg_utils import EngineArgs
+
+        if not getattr(EngineArgs, "_subfp4_e8kv_apc_guarded", False):
+            _orig_create_engine_cfg = EngineArgs.create_engine_config
+
+            def _e8kv_create_engine_config(self: Any, *args: Any, **kwargs: Any) -> Any:
+                vcfg = _orig_create_engine_cfg(self, *args, **kwargs)
+                _enforce_e8kv_disable_apc(getattr(vcfg, "cache_config", None), "EngineArgs.create_engine_config")
+                return vcfg
+
+            EngineArgs.create_engine_config = _e8kv_create_engine_config  # type: ignore[method-assign]
+            EngineArgs._subfp4_e8kv_apc_guarded = True  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+    try:
+        from vllm.v1.core.sched.scheduler import Scheduler
+
+        if not getattr(Scheduler, "_subfp4_e8kv_apc_guarded", False):
+            _orig_sched_init = Scheduler.__init__
+
+            def _e8kv_sched_init(self: Any, *args: Any, **kwargs: Any) -> None:
+                vcfg = kwargs.get("vllm_config", args[0] if args else None)
+                _enforce_e8kv_disable_apc(getattr(vcfg, "cache_config", None), "Scheduler.__init__")
+                _orig_sched_init(self, *args, **kwargs)
+
+            Scheduler.__init__ = _e8kv_sched_init  # type: ignore[method-assign]
+            Scheduler._subfp4_e8kv_apc_guarded = True  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+    try:
+        from vllm.v1.engine.core import EngineCore
+
+        if not getattr(EngineCore, "_subfp4_e8kv_apc_guarded", False):
+            _orig_ec_init = EngineCore.__init__
+
+            def _e8kv_ec_init(self: Any, *args: Any, **kwargs: Any) -> None:
+                vcfg = kwargs.get("vllm_config", args[0] if args else None)
+                _enforce_e8kv_disable_apc(getattr(vcfg, "cache_config", None), "EngineCore.__init__")
+                _orig_ec_init(self, *args, **kwargs)
+
+            EngineCore.__init__ = _e8kv_ec_init  # type: ignore[method-assign]
+            EngineCore._subfp4_e8kv_apc_guarded = True  # type: ignore[attr-defined]
+    except Exception:
+        pass
+
+    try:
+        from vllm.config.vllm import VllmConfig
+
+        if not getattr(VllmConfig, "_subfp4_e8kv_apc_guarded", False):
+            _orig_vcfg_init = VllmConfig.__init__
+
+            def _e8kv_vcfg_init(self: Any, *args: Any, **kwargs: Any) -> None:
+                _orig_vcfg_init(self, *args, **kwargs)
+                _enforce_e8kv_disable_apc(getattr(self, "cache_config", None), "VllmConfig.__init__")
+
+            VllmConfig.__init__ = _e8kv_vcfg_init  # type: ignore[method-assign]
+            VllmConfig._subfp4_e8kv_apc_guarded = True  # type: ignore[attr-defined]
+    except Exception:
+        pass
 
     for dt_name in E8_KV_DTYPE_SPEC:
         if not is_known_kv_cache_dtype(dt_name):
@@ -362,6 +481,11 @@ def register_e8_kv_vllm_plugin() -> None:
                         os.environ["VLLM_KV_CACHE_LAYOUT"] = "HND"
                     if getattr(vcfg.cache_config, "kv_cache_layout", None) is None:
                         vcfg.cache_config.kv_cache_layout = "HND"
+                    allow_apc = os.environ.get("SUBFP4_E8_KV_ALLOW_PREFIX_CACHE", "").strip().lower() in (
+                        "1", "true", "yes", "on"
+                    )
+                    if not allow_apc and getattr(vcfg.cache_config, "enable_prefix_caching", False):
+                        vcfg.cache_config.enable_prefix_caching = False
                 return _orig_resolve_layout(*args, **kwargs)
 
             _kv_layout_mod.resolve_kv_cache_layout = _e8kv_resolve_layout

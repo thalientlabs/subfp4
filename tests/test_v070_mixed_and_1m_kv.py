@@ -311,6 +311,7 @@ def test_v070_mixed_vllm_dispatch_override_and_fused_loaders() -> None:
     qcfg = SubFP4E8Config.from_config(mixed_hf_cfg)
     assert qcfg.is_mixed_v2 is True
     assert qcfg.is_muse_v5 is False
+    assert qcfg.mixed_v2_w2a8 is False  # W2A16 accuracy-first default for mixed_v2
 
     m_qkv_swa = qcfg.get_quant_method(QKVParallelLinear(128, 192, bias=False), "model.layers.0.self_attn.qkv_proj")
     assert isinstance(m_qkv_swa, SubFP4MixedQKVLinearMethod) and m_qkv_swa.q_codec == "e8_table16"
@@ -390,6 +391,38 @@ def test_v070_mixed_vllm_dispatch_override_and_fused_loaders() -> None:
     assert tuple(lm.cold_e8_codes.shape) == (96, 16)
     assert tuple(lm.lr_A.shape) == (128, 16)
     assert tuple(lm.lr_B.shape) == (16, 128)
+
+    # 7. Regression check: `SubFP4E8Res24LinearMethod` and `SubFP4MixedQKVLinearMethod` consume exact
+    #    `pack_e8_res24_sm120` keys (`res8_weight`, NOT `res8_packed`) in `process_weights_after_loading`.
+    import subfp4.vllm_plugin as _vp
+    from unittest.mock import patch
+
+    def _fake_pack_res24(c, idx4, res8, alpha, beta, levels=None):
+        N_p, K8_p = int(c.shape[0]), int(c.shape[1])
+        return {
+            "weight": torch.zeros((N_p // 64, (K8_p * 8) // 128, 4, 32, 4), dtype=torch.int32),
+            "scales_idx4": torch.zeros((N_p // 64, (K8_p * 8) // 128, 4, 8), dtype=torch.int32),
+            "res8_weight": torch.zeros((N_p // 64, (K8_p * 8) // 128, 4, 32, 2), dtype=torch.int32),
+            "alpha_row": alpha.float().clone(),
+            "beta_row": beta.float().clone(),
+            "levels_cpu": torch.tensor([0.8125, 0.9375, 1.125, 1.25], dtype=torch.float32),
+        }
+
+    with patch.object(_vp, "pack_e8_res24_sm120", side_effect=_fake_pack_res24), patch.object(
+        _vp, "_prewarm_mixed_runtime", lambda *_a, **_kw: None
+    ):
+        r24_layer = nn.Module()
+        m_r24 = _vp.SubFP4E8Res24LinearMethod(qcfg)
+        m_r24.create_weights(r24_layer, 128, [64], 128, 64, torch.bfloat16)
+        m_r24.process_weights_after_loading(r24_layer)
+        assert hasattr(r24_layer, "s7_res8_weight")
+        assert tuple(r24_layer.s7_res8_weight.shape) == (1, 1, 4, 32, 2)
+
+        qkv_r24 = nn.Module()
+        m_qkv_glob.create_weights(qkv_r24, 128, [64, 32, 32], 128, 128, torch.bfloat16)
+        m_qkv_glob.process_weights_after_loading(qkv_r24)
+        assert hasattr(qkv_r24, "s7_q_res8_weight")
+        assert tuple(qkv_r24.s7_q_res8_weight.shape) == (1, 1, 4, 32, 2)
 
 
 def test_v070_exporter_and_checkpoint_verify_deep_e2e(capsys: pytest.CaptureFixture[str]) -> None:
@@ -585,6 +618,16 @@ def test_1m_e8_kv_slots_flattened_scratch_and_z3_proofs() -> None:
     mgr.bind_batch(["req_a", "req_e", "req_c", "req_d"])
     e_slot, e_epoch = mgr.get_seq_slot_epoch(1)
     assert e_slot == b_slot and e_epoch > b_epoch
+
+    # Reorder active batch -> every request must keep its exact (req_slot, req_epoch)!
+    a_se = mgr.get_seq_slot_epoch(0)
+    c_se = mgr.get_seq_slot_epoch(2)
+    d_se = mgr.get_seq_slot_epoch(3)
+    mgr.bind_batch(["req_d", "req_a", "req_e", "req_c"])
+    assert mgr.get_seq_slot_epoch(0) == d_se
+    assert mgr.get_seq_slot_epoch(1) == a_se
+    assert mgr.get_seq_slot_epoch(2) == (e_slot, e_epoch)
+    assert mgr.get_seq_slot_epoch(3) == c_se
 
     # 3. Full Z3 proof suite (27/27 UNSAT + 27/27 buggy mutations caught, incl. all 5 1M E8-KV theorems!)
     pytest.importorskip("z3")
