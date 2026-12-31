@@ -2,6 +2,12 @@
 
 All notable changes to `subfp4` are documented in this file.
 
+## [0.7.1] — 2026-12-31
+
+### Changed
+- **PyPI README & documentation refresh:** Permanently updates the published PyPI package description with exact paired macro differences and 95% confidence intervals (`−2.24 ± 2.33 pp`, 95% CI `[-6.80, +2.32] pp`, `p = 0.134`, equivalence unresolved vs `Ora 2.5bpw`; `+0.94 ± 2.15 pp`, 95% CI `[-3.27, +5.16] pp`, `p = 1.0` vs `ISTA IQ2_XS`; `14/18` vs dense BF16 `15/18`, `p = 1.0`, `N = 18` unresolved on `RULER-18`), and updates quickstart pins to `subfp4==0.7.1`.
+- **Zero kernel, runtime, or dependency changes vs `0.7.0`:** Controlled same-GPU A/B benchmarks on `1× NVIDIA RTX PRO 6000` (`vLLM 0.36.0`, live `ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4`) confirmed that keeping `v0.7.0`'s zero-spill `E8-KV` decode kernels and `100%` accuracy-first `Tiled W2A16` prefill default remains optimal (a reduced-register 4-CTA/SM `E8-KV` decode candidate delivered only `+0.32%` e2e at `1M` `e8_k2v2_qjl` and `-0.36%` to `-0.51%` at `250K` with higher power/token, while selective `mlp.gate_up_proj` `W2A8` prefill reduced `250K` TTFT by only `8.17%` and `B=4096` single-layer latency by `3.8%`).
+
 ## [0.7.0] — 2026-12-31
 
 ### Added

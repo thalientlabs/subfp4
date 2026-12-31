@@ -37,7 +37,7 @@ Pin vLLM to `0.36.0` (CUDA 13.2, PyTorch 2.14.0+cu132); newer builds may change 
 docker run --rm --gpus all --ipc=host -p 8000:8000 \
   -v ~/.cache/huggingface:/root/.cache/huggingface \
   vllm/vllm-openai:v0.36.0 \
-  bash -lc 'pip install --no-deps "subfp4==0.7.0" && \
+  bash -lc 'pip install --no-deps "subfp4==0.7.1" && \
     VLLM_KV_CACHE_LAYOUT=HND SUBFP4_CPU_EMBED=1 \
     vllm serve ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4 \
       --quantization subfp4_e8 --dtype bfloat16 --language-model-only \
@@ -54,7 +54,7 @@ docker run --rm --gpus all --ipc=host -p 8000:8000 \
 Or install and verify inside an existing `vllm/vllm-openai:v0.36.0` container:
 
 ```bash
-pip install --no-deps "subfp4==0.7.0"
+pip install --no-deps "subfp4==0.7.1"
 subfp4 verify --deep ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4
 ```
 
@@ -62,8 +62,8 @@ subfp4 verify --deep ThalientLabs/Muse-Glimmer-1.5-30B-SubFP4
 
 - **`262K` compact cache (`9.70 GiB` active peak on RTX PRO 6000):** swap `--kv-cache-dtype e8_k4v2 --kv-cache-memory-bytes 1000000000` for `--kv-cache-dtype e8_k2v2_qjl --kv-cache-memory-bytes 840000000` (`299,764` KV tokens, `1.14× 262K`).
 - **`1M` (`1,048,576`) context (`13.55 GiB` `e8_k4v2` / `12.90 GiB` `e8_k2v2_qjl` on RTX PRO 6000):** set `--max-model-len 1048576 --max-num-batched-tokens 4096 --kv-cache-memory-bytes 3700000000` (for `e8_k4v2`, `1,087,243` KV tokens) or `3000000000` (for `e8_k2v2_qjl`, `1,112,433` KV tokens) with `SUBFP4_E8_KV_PREFILL_TILE_TOKENS=16384`.
-- **`SUBFP4_CPU_EMBED=1`:** streams the `2.69 GB` BF16 `embed_tokens` table directly into pinned host RAM (`0 MB` GPU load spike). `subfp4==0.7.0` also automatically disables vLLM automatic prefix caching when an `E8-KV` cache dtype is active.
-- **Backward compatibility (`subfp4==0.6.2`):** `subfp4==0.7.0` continues to verify and load prior `v0.6.2` checkpoints (pinned at `revision="v0.6.2"` on Hugging Face).
+- **`SUBFP4_CPU_EMBED=1`:** streams the `2.69 GB` BF16 `embed_tokens` table directly into pinned host RAM (`0 MB` GPU load spike). `subfp4>=0.7.0` also automatically disables vLLM automatic prefix caching when an `E8-KV` cache dtype is active.
+- **Backward compatibility (`subfp4==0.6.2`):** `subfp4==0.7.1` continues to verify and load prior `v0.6.2` checkpoints (pinned at `revision="v0.6.2"` on Hugging Face), with identical zero-spill CUDA kernels and runtime behavior to `v0.7.0`.
 
 ## Reference checkpoint
 
