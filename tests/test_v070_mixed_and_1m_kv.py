@@ -60,7 +60,7 @@ from subfp4.vllm_plugin import (
 
 def test_v070_exports_csrc_and_8b_lut_header_parity() -> None:
     """Verify v0.7.0 exports, packaged csrc files, and bit-exact parity of `e8_8b_lut_const.cuh`."""
-    assert subfp4.__version__ == "0.7.1"
+    assert subfp4.__version__ == "0.8.0"
     assert PACKED_MUSE_MIXED_V2_FORMAT == "muse_mixed_v2"
     assert MIXED_CU_PATH.is_file()
     assert LUT8_PATH.is_file()

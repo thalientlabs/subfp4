@@ -1,5 +1,5 @@
 """
-SubFP4 v0.7.1: Zero-Spill Blackwell Mixed-Codec E8/Trellis, 1M `E8-KV`, `TriFP4`, & `BiFP4` Serving Stack
+SubFP4 v0.8.0: Zero-Spill Multi-Arch Mixed-Codec E8/Trellis, 1M `E8-KV`, `TriFP4`, & `BiFP4` Serving Stack
 ===========================================================================================================
 Unified Blackwell inference stack covering consumer/workstation (`sm_120a`) and datacenter
 (`NVIDIA B300 sm_103a`) GPUs with automatic compute-capability and batch-size dispatch,
@@ -18,7 +18,7 @@ Unified Blackwell inference stack covering consumer/workstation (`sm_120a`) and 
 """
 from __future__ import annotations
 
-__version__ = "0.7.1"
+__version__ = "0.8.0"
 
 __all__ = [
     "__version__",
