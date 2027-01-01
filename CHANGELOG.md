@@ -2,6 +2,36 @@
 
 All notable changes to `subfp4` are documented in this file.
 
+## [0.8.0] — 2027-01-01
+
+### Added
+- **Multi-architecture support (`sm_80`–`sm_121a`, `subfp4_fp4_compat.cuh`, `ops_e8_kv.py`, `ops_mixed.py`, `ops_muse_v5.py`):**
+  - Extends `E8-KV` and mixed-codec `W2A16` weight kernels across NVIDIA Ampere (`sm_80`/`sm_86`), Ada (`sm_89`), Hopper (`sm_90`), and Blackwell (`sm_100a`/`sm_103a`/`sm_120a`/`sm_121a`, including `DGX Spark` `sm_121a` auto-detection).
+  - Bit-exact `0`-ULP FP4/FP8 LUT and software conversion shims verified exhaustively against Blackwell hardware intrinsics (`0` mismatches across `256` E2M1, `256` UE4M3, `131,072` E4M3x2, `65,572` float2->FP4x2, and `147,490` float2->FP8x2 vectors).
+- **Default-ON APC-native `E8-KV` (`subfp4_e8_kv_sm120.cu`, `vllm_e8_kv_plugin.py`):**
+  - Atomic physical-block-0 (`b0`) prefix-root metadata publication (`MU_END_POS = 128` aligned with `--block-size 128`, `DEFAULT_MAX_PREFIX_ROOTS = 256`), `vLLM 0.36.0` ModelRunner V2 authoritative `batch_req_state.req_ids` slot binding with Step-1 deferred binding, `n_new`-only eviction guard, and padded CUDA-Graph tail zeroing.
+  - Enabled by default (`SUBFP4_E8_KV_ENABLE_APC=1`; opt out with `=0`).
+- **Universal `HEAD_DIM ∈ {64, 128, 256}` & standalone model-agnostic `E8-KV` (`subfp4_e8_kv_sm120.cu`, `ops_e8_kv.py`, `vllm_e8_kv_plugin.py`):**
+  - Expands `E8-KV` to `54` zero-spill CUDA kernels covering `D=64` (`H_64`), `D=128` (`H_128`), and `D=256` (`2×H_128`) across all 3 wire modes (`e8_k4v2`, `e8_k2v2_qjl`, `e8_k2v2_gt`) with dynamic `mu`-centering enabled on `e8_k4v2` (`center_start_pos = 4`).
+  - Auto-detects pure full-attention vs hybrid sliding-window architectures (including `vLLM 0.36.0` `(left, right)` tuple sliding windows) and serves unmodified Hugging Face checkpoints (`NO --quantization` required).
+- **1-command serving CLI (`subfp4 serve <model> --coding-agent [--ctx N]`):**
+  - Automatically injects `--quantization` only for SubFP4 checkpoints (omitting it for stock models), configures `E8-KV` (`e8_k4v2`), `VLLM_KV_CACHE_LAYOUT=HND`, `--block-size 128`, `TRITON_ATTN`, `--language-model-only` for multimodal VLMs, pinned CPU embedding offload (`SUBFP4_CPU_EMBED=1`), default-ON APC, and model-appropriate tool/reasoning parsers.
+- **Expanded formal verification & CPU test suite:**
+  - `30/30` Z3 SMT formal theorems PROVED UNSAT (`30/30` injected bugs caught), adding `E8KV_APC_T1` (atomic `b0` root alignment & invalidation), `E8KV_APC_T2` (IEEE-754 RN tie-to-even LUT exactness), and `E8KV_HD_T1` (multi-head-dim `D ∈ {64, 128, 256}` stride & RHT safety).
+  - `83` CPU `pytest` tests (`tests/test_e8kv_apc_and_multiarch.py`, `tests/test_e8kv_universal_headdim_and_cli.py`, and existing suites) passing in GitHub Actions CI on Python 3.11 and 3.12.
+
+### Verified (live `v0.8.0` wheel on `1× RTX 4090`, `1× H200`, & `1× RTX PRO 6000`, `vLLM 0.36.0`)
+- **Zero-spill compiler certification (`nvcc 13.2`):** All `133/133` kernels (`54` `E8-KV` + `51` mixed-codec + `28` legacy scale4/Q8/NVFP4) compiled with `0` register spills and `0 B` stack across `34/34` cross-arch `sm_80`–`sm_121a` builds, and re-verified natively on `RTX 4090` (`sm_89`, `max_regs=215`) and `NVIDIA H200` (`sm_90`, `max_regs=223`) from the certified `0.8.0` wheel.
+- **Live `1× RTX 4090` (`24 GB`, Ada `sm_89`, `Muse-Glimmer-1.5-30B-SubFP4`):**
+  - **`1M` (`1,048,576`, zero truncation) `e8_k2v2_qjl` (default APC ON, zero env vars):** `11.45 GiB` idle / `12.56 GiB` active peak (`12.09 GiB` `nvidia-smi`, `> 11.4 GiB` free); Turn 1 Cold (`1,048,291` in): `1,240.42 s` (`20.67 m`), `26.95 tok/s`, Passkey A @ 50% PASS; Turn 2 Warm block-aligned APC (`1,048,302` in): **`4.039 s` (`307.11×` speedup)**, **`99.99%` `/metrics` hit** (`1,048,192 / 1,048,302`), `27.00 tok/s`, Passkey B @ 85% PASS; `err_flag = 0` across all `13/13` layers. *(Under `vLLM 0.36.0` default hybrid `SlidingWindowManager` Marconi retention, immediate Turn-2 hit requires standard multi-turn append or a `<= 127`-token Turn-1 suffix past the shared prefix; branching a standalone second question after a `> 127`-token Turn-1 prompt re-prefills cold on Turn 2.)*
+  - **1-Command CLI (`subfp4 serve <model> --coding-agent --ctx 262144`):** `1,480,053` KV tokens (`5.65×` @ `262K`), `18.63 GiB` active peak (`18.16 GiB` `nvidia-smi`), **`3/3` NIAH** (`32K`/`128K`/`250K`), **`368.47×` `180K` 3-turn APC speedup** (`97.09 s -> 0.264 s`, `99.96%` hit, `3/3` passkeys), `err_flag = 0`.
+- **Live `1× NVIDIA H200` (`141 GB`, Hopper `sm_90`, unmodified `NousResearch/Meta-Llama-3.1-8B-Instruct`, `102.75 GiB` identical KV budget, `NO --quantization`, default APC ON):**
+  - **KV capacity:** Standalone `e8_k4v2` (`4,048,384` tok, `30.89×` @ `128K`, **`4.82×` vs `BF16`**) and `e8_k2v2_qjl` (`5,108,608` tok, `38.98×` @ `128K`, **`6.08×` vs `BF16`**) compress all `32/32` layers vs `BF16` (`840,704`, `6.41×`), `FP8` (`1,680,384`, `12.82×`), `turboquant_4bit_nc` (`2,363,200`, `18.03×`, `28/32` layers), and `turboquant_3bit_nc` (`2,795,008`, `21.32×`, `28/32` layers).
+  - **Throughput & accuracy:** At `c=1 @ 128K`, `e8_k4v2` (`25.92 tok/s`) is **`1.49×` / `2.05×` faster** than `turboquant_4bit_nc` (`17.34`) / `turboquant_3bit_nc` (`12.65`), and `e8_k2v2_qjl` (`25.25 tok/s`) is **`1.46×` / `2.00×` faster**; at `c=8 × 64K` (`512K` active KV), `BF16` (`133.25` agg / `40.31` wall / `14.96 s` mean TTFT) and `FP8` (`182.75` / `47.44` / `13.01 s`) lead on `FLASH_ATTN`, while `turboquant_4bit_nc` (`42.04` / `21.38` / `22.32 s`) and `turboquant_3bit_nc` (`37.92` / `20.24` / `22.52 s`) run ahead of `e8_k4v2` (`35.13` / `17.82` / `27.41 s`) and `e8_k2v2_qjl` (`36.37` / `16.69` / `31.53 s`). Both `E8-KV` modes achieved **`10/10` NIAH** (`64K`, `128K`, `8/8` `c=8`), **`78.36×` / `73.27×` `64K` APC speedup** (`3/3` passkeys, `131,072` hits), and **`err_flag = 0`** across all `32/32` layers.
+- **Live `1× RTX PRO 6000` (`sm_120a`, universal `HEAD_DIM` & APC quality gates):**
+  - Non-128 standalone stock models via 1-command CLI: `unsloth/Llama-3.2-1B-Instruct` (`D=64`, `54 B/head/tok`, `5.18×` APC, `3/3` NIAH, `err_flag = 0`) and `unsloth/gemma-3-1b-it` (`D=256`, `212 B/head/tok`, `2.65×` APC, `3/3` NIAH, `err_flag = 0`).
+  - `Muse-Glimmer-1.5-30B-SubFP4` APC quality & stress: `289.83×` `180K` APC (`5/5`), `34/34` (`100%`) tight-KV eviction stress (`11.3×–14.3×` turnover), full `AIME 24/25` (`N=60`, `c=16`, APC ON) `52/60` (`86.67%`, zero regression), and selected 24-problem AIME-24 regression subset `22/24` (`91.67%`, distinct from full `AIME 24/25` `52/60`), `err_flag = 0`.
+
 ## [0.7.1] — 2026-12-31
 
 ### Changed
