@@ -559,6 +559,7 @@ e8_kv_update_ctrl_and_mu_kernel(
                     mode = 1;
                 }
             } else if (pos0 < MU_END_POS) {
+                int cur_tag = prefix_root_tag[r_idx];
                 bool conflict = false;
                 for (int j = 0; j < num_seqs; ++j) {
                     if (j == seq_i) continue;
@@ -571,7 +572,9 @@ e8_kv_update_ctrl_and_mu_kernel(
                     int jb0 = block_tables[(size_t)j * max_blocks_per_seq];
                     if (jb0 < 0 || (jb0 % max_prefix_roots) != r_idx || jb0 == b0) continue;
                     int jpos0 = jlen - jnew;
-                    if (jpos0 >= MU_END_POS || (jpos0 < MU_END_POS && j < seq_i)) {
+                    bool j_reads = (jpos0 >= MU_END_POS && cur_tag == jb0);
+                    bool j_writes = (jpos0 < MU_END_POS && (jlen >= MU_END_POS || jpos0 == 0) && j < seq_i);
+                    if (j_reads || j_writes) {
                         conflict = true;
                         break;
                     }

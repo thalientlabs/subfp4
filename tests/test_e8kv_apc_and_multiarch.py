@@ -300,26 +300,12 @@ def test_e8kv_apc_alignment_and_prefix_root_allocation_math() -> None:
 
 
 def test_e8kv_apc_env_toggle_behavior(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify safe v0.7 default (APC off) vs opt-in `SUBFP4_E8_KV_ENABLE_APC=1` toggle."""
+    """Verify certified default-ON APC (`SUBFP4_E8_KV_ENABLE_APC=1`) and explicit opt-out (`=0`)."""
     monkeypatch.delenv("SUBFP4_E8_KV_ENABLE_APC", raising=False)
     monkeypatch.delenv("SUBFP4_E8_KV_ALLOW_PREFIX_CACHE", raising=False)
     monkeypatch.delenv("SUBFP4_E8_KV_MAX_PREFIX_ROOTS", raising=False)
 
-    assert is_e8_kv_apc_enabled() is False
-    assert resolve_e8_kv_max_prefix_roots() == 0
-
-    for dt in E8_KV_DTYPE_SPEC:
-        cfg = SimpleNamespace(cache_dtype=dt, enable_prefix_caching=True)
-        kept = _apply_e8kv_apc_policy(cfg, "unit_test")
-        assert kept is False and cfg.enable_prefix_caching is False
-
-    # Unrelated cache_dtype must remain untouched
-    cfg_auto = SimpleNamespace(cache_dtype="auto", enable_prefix_caching=True)
-    assert _apply_e8kv_apc_policy(cfg_auto, "unit_test") is True
-    assert cfg_auto.enable_prefix_caching is True
-
-    # Opt-in SUBFP4_E8_KV_ENABLE_APC=1 preserves enable_prefix_caching=True and activates 256 roots
-    monkeypatch.setenv("SUBFP4_E8_KV_ENABLE_APC", "1")
+    # Default (unset): APC enabled with 256 prefix roots and enable_prefix_caching preserved
     assert is_e8_kv_apc_enabled() is True
     assert resolve_e8_kv_max_prefix_roots() == 256
 
@@ -330,6 +316,33 @@ def test_e8kv_apc_env_toggle_behavior(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setenv("SUBFP4_E8_KV_MAX_PREFIX_ROOTS", "512")
     assert resolve_e8_kv_max_prefix_roots() == 512
+    monkeypatch.delenv("SUBFP4_E8_KV_MAX_PREFIX_ROOTS", raising=False)
+
+    # Explicit opt-out via SUBFP4_E8_KV_ENABLE_APC=0/false/no/off disables APC and allocates 0 roots
+    for opt_out in ("0", "false", "no", "off"):
+        monkeypatch.setenv("SUBFP4_E8_KV_ENABLE_APC", opt_out)
+        assert is_e8_kv_apc_enabled() is False
+        assert resolve_e8_kv_max_prefix_roots() == 0
+        for dt in E8_KV_DTYPE_SPEC:
+            cfg = SimpleNamespace(cache_dtype=dt, enable_prefix_caching=True)
+            kept = _apply_e8kv_apc_policy(cfg, "unit_test")
+            assert kept is False and cfg.enable_prefix_caching is False
+
+    # Unrelated cache_dtype must remain untouched even when E8-KV APC is opted out
+    cfg_auto = SimpleNamespace(cache_dtype="auto", enable_prefix_caching=True)
+    assert _apply_e8kv_apc_policy(cfg_auto, "unit_test") is True
+    assert cfg_auto.enable_prefix_caching is True
+
+    # Legacy env opt-out also honored when primary var is unset
+    monkeypatch.delenv("SUBFP4_E8_KV_ENABLE_APC", raising=False)
+    monkeypatch.setenv("SUBFP4_E8_KV_ALLOW_PREFIX_CACHE", "0")
+    assert is_e8_kv_apc_enabled() is False
+    assert resolve_e8_kv_max_prefix_roots() == 0
+
+    # Explicit SUBFP4_E8_KV_ENABLE_APC=1 overrides legacy=0
+    monkeypatch.setenv("SUBFP4_E8_KV_ENABLE_APC", "1")
+    assert is_e8_kv_apc_enabled() is True
+    assert resolve_e8_kv_max_prefix_roots() == 256
 
 
 def test_new_z3_theorems_directly() -> None:
@@ -345,3 +358,100 @@ def test_new_z3_theorems_directly() -> None:
 
     r2 = verify_e8kv_apc_t2_lut_compat_exactness()
     assert r2.status == "PROVED (UNSAT)" and r2.bug_caught is True, r2
+
+
+def test_model_runner_v2_slot_alignment_lifo_partial_and_finish(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Regression test for vLLM 0.36+ ModelRunner V2 (`prepare_inputs` + `finish_requests`):
+      1. LIFO-reversed `req_states.req_id_to_index` MUST NOT reverse slot assignments vs `batch_req_state.req_ids`.
+      2. Partial-batch scheduling (e.g. 2 of 8 live reqs) MUST NOT evict the other 6 live requests!
+      3. Padded CUDA Graph tail slots `[n:cap]` MUST be `(-1, 0)`.
+      4. Step-1 deferred binding (before `_SLOT_MGR` is created) MUST bind immediately when `_SLOT_MGR` initializes.
+      5. `finish_requests` MUST release finished slots and zero GPU slot arrays once idle.
+    """
+    import subfp4.vllm_e8_kv_plugin as plug
+
+    monkeypatch.setattr(plug, "_SLOT_MGR", None)
+    monkeypatch.setattr(plug, "_PENDING_REQ_IDS", None)
+    monkeypatch.setattr(plug, "_PENDING_LIVE_IDS", None)
+    monkeypatch.setattr(plug, "_LAYER_STATES", [])
+
+    class _MockRunnerV2:
+        def __init__(self) -> None:
+            # LIFO-reversed index allocation matching vLLM 0.36 RequestState!
+            self.req_states = SimpleNamespace(req_id_to_index={})
+
+        def finish_requests(self, scheduler_output: SimpleNamespace) -> None:
+            for rid in getattr(scheduler_output, "finished_req_ids", []) or []:
+                self.req_states.req_id_to_index.pop(rid, None)
+
+        def prepare_inputs(
+            self,
+            scheduler_output: SimpleNamespace,
+            batch_req_state: SimpleNamespace,
+            batch_desc: Any = None,
+            num_active_loras: int = 0,
+        ) -> SimpleNamespace:
+            return SimpleNamespace(req_ids=list(batch_req_state.req_ids))
+
+    assert plug._patch_runner_class(_MockRunnerV2) is True
+    runner = _MockRunnerV2()
+
+    # Step 1 (prefill of 8 concurrent reqs BEFORE _SLOT_MGR exists; LIFO req_id_to_index reversed!)
+    all_8 = [f"req_{i}" for i in range(8)]
+    runner.req_states.req_id_to_index = {rid: 7 - i for i, rid in enumerate(all_8)}
+    runner.prepare_inputs(
+        SimpleNamespace(finished_req_ids=[], num_scheduled_tokens={r: 256 for r in all_8}),
+        SimpleNamespace(req_ids=list(all_8)),
+    )
+    mgr = plug._get_or_create_slot_mgr(max_reqs=8, device=torch.device("cpu"))
+    step1_se = {rid: mgr.get_seq_slot_epoch(i) for i, rid in enumerate(all_8)}
+    assert len({s for s, _ in step1_se.values()}) == 8
+    # Padded tail slot 8 must be (-1, 0)
+    sl10, ep10 = mgr.get_batch_tensors(10)
+    assert sl10[8:].tolist() == [-1, -1]
+    assert ep10[8:].tolist() == [0, 0]
+
+    # Step 2 (partial batch: only req_0 and req_5 scheduled while all 8 remain live!)
+    # Even though free_slots == 0 < n == 2, NONE of the other 6 live reqs may be evicted!
+    runner.prepare_inputs(
+        SimpleNamespace(finished_req_ids=[], num_scheduled_tokens={"req_0": 1, "req_5": 1}),
+        SimpleNamespace(req_ids=["req_0", "req_5"]),
+    )
+    assert mgr.get_seq_slot_epoch(0) == step1_se["req_0"]
+    assert mgr.get_seq_slot_epoch(1) == step1_se["req_5"]
+    sl8, ep8 = mgr.get_batch_tensors(8)
+    assert sl8[2:8].tolist() == [-1] * 6
+    assert ep8[2:8].tolist() == [0] * 6
+    assert len(mgr._req_map) == 8  # All 6 unscheduled live requests preserved!
+
+    # Step 3 (all 8 decode together again, reordered): every request MUST keep its exact Step-1 (slot, epoch)!
+    rev_8 = list(reversed(all_8))
+    runner.prepare_inputs(
+        SimpleNamespace(finished_req_ids=[], num_scheduled_tokens={r: 1 for r in rev_8}),
+        SimpleNamespace(req_ids=rev_8),
+    )
+    for i, rid in enumerate(rev_8):
+        assert mgr.get_seq_slot_epoch(i) == step1_se[rid]
+
+    # Step 4 (finish req_2 & req_6, add req_8 & req_9): freed slots reused with strictly newer epochs!
+    fin_out = SimpleNamespace(finished_req_ids=["req_2", "req_6"], num_scheduled_tokens={})
+    runner.finish_requests(fin_out)
+    assert "req_2" not in mgr._req_map and "req_6" not in mgr._req_map
+    runner.req_states.req_id_to_index["req_8"] = 5
+    runner.req_states.req_id_to_index["req_9"] = 1
+    next_batch = ["req_8", "req_0", "req_9"]
+    runner.prepare_inputs(
+        SimpleNamespace(finished_req_ids=[], num_scheduled_tokens={r: 1 for r in next_batch}),
+        SimpleNamespace(req_ids=next_batch),
+    )
+    assert mgr.get_seq_slot_epoch(1) == step1_se["req_0"]
+    assert mgr.get_seq_slot_epoch(0)[0] in (step1_se["req_2"][0], step1_se["req_6"][0])
+    assert mgr.get_seq_slot_epoch(0)[1] > max(e for _, e in step1_se.values())
+
+    # Step 5 (finish all remaining requests): GPU slot/epoch arrays cleanly cleared to (-1, 0)!
+    runner.finish_requests(SimpleNamespace(finished_req_ids=list(mgr._req_map.keys())))
+    assert len(mgr._req_map) == 0
+    sl_fin, ep_fin = mgr.get_batch_tensors(8)
+    assert sl_fin.tolist() == [-1] * 8
+    assert ep_fin.tolist() == [0] * 8

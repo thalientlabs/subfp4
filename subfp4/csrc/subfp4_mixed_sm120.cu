@@ -2088,7 +2088,7 @@ e8_gs16_scattered_gemv_kernel(
 }
 
 template <int B_MAX>
-__global__ void __launch_bounds__(128, 8)
+__global__ void __launch_bounds__(128, (B_MAX == 1 ? 8 : 4))
 nvfp4_scattered_gemv_kernel(
     const uint2 * __restrict__ hot_q_u2,          // [n_hot, K/16] (8 B = 16 nibbles per GS=16 group)
     const uint8_t * __restrict__ hot_scales_ue,   // [n_hot, K/16]

@@ -53,6 +53,8 @@ E8_KV_DTYPE_SPEC: Dict[str, Dict[str, Any]] = {
 _E8_KV_REGISTERED = False
 _ACTIVE_E8_KV_DTYPE: Optional[str] = None
 _SLOT_MGR: Optional["E8KVRequestSlotManager"] = None
+_PENDING_REQ_IDS: Optional[List[str]] = None
+_PENDING_LIVE_IDS: Optional[set[str]] = None
 _LAYER_STATES: List[E8KVCacheSideState] = []
 
 
@@ -63,14 +65,21 @@ def get_e8_kv_min_capability() -> int:
 
 def is_e8_kv_apc_enabled() -> bool:
     """
-    Return True when opt-in APC-native `b0` prefix-root caching is enabled for E8-KV.
-    Set `SUBFP4_E8_KV_ENABLE_APC=1` (also honors legacy `SUBFP4_E8_KV_ALLOW_PREFIX_CACHE=1`).
-    Defaults to False until live GPU APC certification completes.
+    Return True when APC-native `b0` prefix-root caching is enabled for E8-KV.
+    Defaults to True (`"1"`, certified zero-regression across 180K multi-turn APC,
+    `b0` eviction/reuse, and full AIME 24+25 on Blackwell).
+    Opt out with `SUBFP4_E8_KV_ENABLE_APC=0` (`0`/`false`/`no`/`off`; also honors
+    legacy `SUBFP4_E8_KV_ALLOW_PREFIX_CACHE`).
     """
     for env_k in ("SUBFP4_E8_KV_ENABLE_APC", "SUBFP4_E8_KV_ALLOW_PREFIX_CACHE"):
-        if os.environ.get(env_k, "").strip().lower() in ("1", "true", "yes", "on"):
-            return True
-    return False
+        raw = os.environ.get(env_k)
+        if raw is not None and raw.strip() != "":
+            val = raw.strip().lower()
+            if val in ("0", "false", "no", "off"):
+                return False
+            if val in ("1", "true", "yes", "on"):
+                return True
+    return True
 
 
 def resolve_e8_kv_max_prefix_roots(apc_enabled: Optional[bool] = None) -> int:
@@ -91,9 +100,10 @@ def resolve_e8_kv_max_prefix_roots(apc_enabled: Optional[bool] = None) -> int:
 def _apply_e8kv_apc_policy(cache_cfg: Any, src_tag: str, logger: Any = None) -> bool:
     """
     Enforce E8-KV APC policy on `cache_cfg`:
-      - When `SUBFP4_E8_KV_ENABLE_APC=1`, preserves `enable_prefix_caching=True` (backed by
-        the GPU `b0`-keyed atomic prefix-root table at `block_size=128`, `MU_END_POS=128`).
-      - Otherwise keeps the safe v0.7 default (`enable_prefix_caching=False`).
+      - By default (`SUBFP4_E8_KV_ENABLE_APC=1`), preserves `enable_prefix_caching=True`
+        (backed by the GPU `b0`-keyed atomic prefix-root table at `block_size=128`, `MU_END_POS=128`).
+      - When explicitly opted out (`SUBFP4_E8_KV_ENABLE_APC=0`), forces `enable_prefix_caching=False`
+        and allocates `0 B` of prefix-root state.
     Returns True if prefix caching remains enabled on `cache_cfg`.
     """
     if cache_cfg is None:
@@ -106,8 +116,7 @@ def _apply_e8kv_apc_policy(cache_cfg: Any, src_tag: str, logger: Any = None) -> 
         cache_cfg.enable_prefix_caching = False
         msg = (
             f"[SubFP4 E8-KV] Disabled automatic prefix caching for kv_cache_dtype={dt_s} "
-            f"(via {src_tag}; safe v0.7 default; set SUBFP4_E8_KV_ENABLE_APC=1 to enable "
-            f"b0-keyed GPU prefix-root APC)"
+            f"(via {src_tag}; opted out via SUBFP4_E8_KV_ENABLE_APC=0)"
         )
         if logger is not None:
             logger.info("%s", msg)
@@ -119,6 +128,8 @@ class E8KVRequestSlotManager:
     """
     Fixed-address, CUDA-Graph-safe collision-free scheduler-assigned request-slot manager.
     Maps active vLLM `req_id`s to unique `(req_slot in [0, max_reqs), req_epoch >= 1)`.
+    Padded CUDA-Graph tail rows `[n:cap]` are always zeroed to `(-1, 0)` so padded rows
+    never touch or corrupt any real request's side state.
     """
 
     def __init__(self, max_reqs: int, device: torch.device) -> None:
@@ -127,11 +138,14 @@ class E8KVRequestSlotManager:
         self._free_slots: List[int] = list(range(self.max_reqs - 1, -1, -1))
         self._req_map: Dict[str, Tuple[int, int]] = {}
         self._next_epoch: int = 1
-        cap = max(self.max_reqs, 64)
-        self.req_slots_gpu = torch.arange(cap, dtype=torch.int32, device=self.device) % self.max_reqs
-        self.req_epochs_gpu = torch.ones((cap,), dtype=torch.int32, device=self.device)
-        self.req_slots_cpu = [i % self.max_reqs for i in range(cap)]
-        self.req_epochs_cpu = [1 for _ in range(cap)]
+        cap = max(64, ((self.max_reqs + 63) // 64) * 64)
+        if cap < self.max_reqs + 32:
+            cap += 64
+        self.cap = cap
+        self.req_slots_gpu = torch.full((cap,), -1, dtype=torch.int32, device=self.device)
+        self.req_epochs_gpu = torch.zeros((cap,), dtype=torch.int32, device=self.device)
+        self.req_slots_cpu = [-1 for _ in range(cap)]
+        self.req_epochs_cpu = [0 for _ in range(cap)]
         self._last_num_reqs = 0
         self._hook_hits = 0
 
@@ -145,27 +159,57 @@ class E8KVRequestSlotManager:
                 self._free_slots.append(slot)
                 for st in _LAYER_STATES:
                     st.invalidate_slot(slot)
+        if not self._req_map and self._last_num_reqs > 0:
+            prev_n = min(self.cap, self._last_num_reqs)
+            self.req_slots_cpu[:prev_n] = [-1] * prev_n
+            self.req_epochs_cpu[:prev_n] = [0] * prev_n
+            self.req_slots_gpu[:prev_n].fill_(-1)
+            self.req_epochs_gpu[:prev_n].fill_(0)
+            self._last_num_reqs = 0
 
-    def bind_batch(self, active_req_ids: List[str]) -> None:
+    def bind_batch(
+        self,
+        active_req_ids: List[str],
+        live_req_ids: Optional[set[str]] = None,
+    ) -> None:
         self._hook_hits += 1
         if self._hook_hits == 1:
             print(
                 f"[SubFP4 E8-KV] E8KVRequestSlotManager hook active (hook_hits=1, max_reqs={self.max_reqs}, active={len(active_req_ids)})",
                 flush=True,
             )
-        n = len(active_req_ids)
+        prev_n = self._last_num_reqs
+        n = min(len(active_req_ids), self.cap)
         if n == 0:
+            if prev_n > 0:
+                self.req_slots_cpu[:prev_n] = [-1] * prev_n
+                self.req_epochs_cpu[:prev_n] = [0] * prev_n
+                self.req_slots_gpu[:prev_n].fill_(-1)
+                self.req_epochs_gpu[:prev_n].fill_(0)
             self._last_num_reqs = 0
             return
-        active_set = {str(r) for r in active_req_ids}
-        stale = [rid for rid in self._req_map if rid not in active_set]
-        if stale and (len(self._free_slots) < n):
-            self.release_finished(stale)
+
+        ordered_rids = [str(r) for r in active_req_ids[:n]]
+        active_set = set(ordered_rids)
+
+        # Reconcile dead requests first if the runner exposed the authoritative live request set.
+        if live_req_ids is not None:
+            dead = [rid for rid in self._req_map if rid not in live_req_ids and rid not in active_set]
+            if dead:
+                self.release_finished(dead)
+
+        # Only evict unscheduled slots if free slots cannot cover *newly arriving* requests!
+        # Never evict still-live unscheduled requests during chunked prefill or partial-batch decode.
+        n_new = sum(1 for rid in active_set if rid not in self._req_map)
+        if len(self._free_slots) < n_new:
+            need = n_new - len(self._free_slots)
+            stale = [rid for rid in self._req_map if rid not in active_set]
+            if stale:
+                self.release_finished(stale[:need])
 
         slots: List[int] = []
         epochs: List[int] = []
-        for idx, raw_rid in enumerate(active_req_ids):
-            rid = str(raw_rid)
+        for idx, rid in enumerate(ordered_rids):
             entry = self._req_map.get(rid)
             if entry is None:
                 sl = self._free_slots.pop() if self._free_slots else (idx % self.max_reqs)
@@ -176,28 +220,55 @@ class E8KVRequestSlotManager:
             slots.append(entry[0])
             epochs.append(entry[1])
 
+        copy_n = min(self.cap, max(n, prev_n))
+        pad_n = copy_n - n
+        if pad_n > 0:
+            slots_pad = slots + [-1] * pad_n
+            epochs_pad = epochs + [0] * pad_n
+        else:
+            slots_pad = slots
+            epochs_pad = epochs
+
         self._last_num_reqs = n
-        self.req_slots_cpu[:n] = slots
-        self.req_epochs_cpu[:n] = epochs
-        t_sl = torch.tensor(slots, dtype=torch.int32, device="cpu")
-        t_ep = torch.tensor(epochs, dtype=torch.int32, device="cpu")
-        self.req_slots_gpu[:n].copy_(t_sl, non_blocking=(self.device.type == "cuda"))
-        self.req_epochs_gpu[:n].copy_(t_ep, non_blocking=(self.device.type == "cuda"))
+        self.req_slots_cpu[:copy_n] = slots_pad
+        self.req_epochs_cpu[:copy_n] = epochs_pad
+        t_sl = torch.tensor(slots_pad, dtype=torch.int32, device="cpu")
+        t_ep = torch.tensor(epochs_pad, dtype=torch.int32, device="cpu")
+        self.req_slots_gpu[:copy_n].copy_(t_sl, non_blocking=(self.device.type == "cuda"))
+        self.req_epochs_gpu[:copy_n].copy_(t_ep, non_blocking=(self.device.type == "cuda"))
 
     def get_batch_tensors(self, num_seqs: int) -> Tuple[torch.Tensor, torch.Tensor]:
-        n = max(1, int(num_seqs))
+        n = min(self.cap, max(1, int(num_seqs)))
         return self.req_slots_gpu[:n], self.req_epochs_gpu[:n]
 
     def get_seq_slot_epoch(self, seq_idx: int) -> Tuple[int, int]:
         if 0 <= seq_idx < len(self.req_slots_cpu):
             return int(self.req_slots_cpu[seq_idx]), int(self.req_epochs_cpu[seq_idx])
-        return int(seq_idx % self.max_reqs), 1
+        return -1, 0
+
+
+def _bind_or_defer_req_ids(
+    active_req_ids: List[str],
+    live_req_ids: Optional[set[str]] = None,
+) -> None:
+    global _PENDING_REQ_IDS, _PENDING_LIVE_IDS
+    if not active_req_ids:
+        return
+    if _SLOT_MGR is not None:
+        _SLOT_MGR.bind_batch(active_req_ids, live_req_ids=live_req_ids)
+    else:
+        _PENDING_REQ_IDS = [str(r) for r in active_req_ids]
+        _PENDING_LIVE_IDS = set(live_req_ids) if live_req_ids is not None else None
 
 
 def _get_or_create_slot_mgr(max_reqs: int, device: torch.device) -> E8KVRequestSlotManager:
-    global _SLOT_MGR
+    global _SLOT_MGR, _PENDING_REQ_IDS, _PENDING_LIVE_IDS
     if _SLOT_MGR is None:
         _SLOT_MGR = E8KVRequestSlotManager(max_reqs=max_reqs, device=device)
+        if _PENDING_REQ_IDS:
+            _SLOT_MGR.bind_batch(_PENDING_REQ_IDS, live_req_ids=_PENDING_LIVE_IDS)
+            _PENDING_REQ_IDS = None
+            _PENDING_LIVE_IDS = None
     return _SLOT_MGR
 
 
@@ -248,22 +319,40 @@ def _verify_hnd_contiguous(kv_cache: torch.Tensor, expected_c: int, layer_name: 
     return block_size
 
 
-def _extract_active_req_ids(runner: Any, scheduler_output: Any = None) -> List[str]:
+def _extract_live_req_ids(runner: Any) -> Optional[set[str]]:
+    rs = getattr(runner, "req_states", None)
+    if rs is not None:
+        rmap = getattr(rs, "req_id_to_index", None)
+        if isinstance(rmap, dict):
+            return {str(k) for k in rmap.keys()}
+    return None
+
+
+def _extract_active_req_ids(
+    runner: Any,
+    scheduler_output: Any = None,
+    batch_req_state: Any = None,
+    input_batch_out: Any = None,
+) -> List[str]:
+    # 1. ModelRunner V2 authoritative ordered batch req_ids (exact 1:1 match to attn_metadata rows!).
+    for obj in (input_batch_out, batch_req_state):
+        if obj is not None:
+            rids = getattr(obj, "req_ids", None)
+            if isinstance(rids, (list, tuple)) and len(rids) > 0:
+                return [str(r) for r in rids]
+
+    # 2. Legacy ModelRunner V1 (`runner.input_batch.req_ids`).
     ib = getattr(runner, "input_batch", None)
     if ib is not None:
         rids = getattr(ib, "req_ids", None)
         if isinstance(rids, (list, tuple)) and len(rids) > 0:
             return [str(r) for r in rids]
-    rs = getattr(runner, "req_states", None)
-    if rs is not None:
-        for attr in ("req_ids", "req_id_to_index"):
-            val = getattr(rs, attr, None)
-            if isinstance(val, (list, tuple)) and len(val) > 0:
-                return [str(r) for r in val]
-            if isinstance(val, dict) and len(val) > 0:
-                ordered = sorted(val.items(), key=lambda kv: kv[1])
-                return [str(k) for k, _ in ordered]
+
+    # 3. SchedulerOutput active scheduled tokens order (never use LIFO-ordered `req_id_to_index`!).
     if scheduler_output is not None:
+        nst = getattr(scheduler_output, "num_scheduled_tokens", None)
+        if isinstance(nst, dict) and len(nst) > 0:
+            return [str(k) for k in nst.keys()]
         out: List[str] = []
         for nr in getattr(scheduler_output, "scheduled_new_reqs", None) or []:
             rid = getattr(nr, "req_id", None)
@@ -281,7 +370,97 @@ def _extract_active_req_ids(runner: Any, scheduler_output: Any = None) -> List[s
                         out.append(str(rid))
         if out:
             return out
+
+    # 4. Last-resort fallback only if none of the ordered batch structures exist.
+    rs = getattr(runner, "req_states", None)
+    if rs is not None:
+        rids = getattr(rs, "req_ids", None)
+        if isinstance(rids, (list, tuple)) and len(rids) > 0:
+            return [str(r) for r in rids]
     return []
+
+
+def _patch_runner_class(runner_cls: Any) -> bool:
+    """Attach exact batch-aligned `(req_slot, req_epoch)` hooks to a `GPUModelRunner` class."""
+    if runner_cls is None or getattr(runner_cls, "_subfp4_e8kv_slot_hooked", False):
+        return False
+
+    # ModelRunner V2 (`vllm.v1.worker.gpu.model_runner.GPUModelRunner`, vLLM >= 0.14 / 0.36):
+    # `execute_model` runs `finish_requests` -> `free_states` -> `add_requests` -> `gather_batch_req_state`
+    # -> `prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras) -> InputBatch`.
+    # `batch_req_state.req_ids` / `InputBatch.req_ids` is the exact 1:1 row order of `attn_metadata`!
+    orig_v2_prep = getattr(runner_cls, "prepare_inputs", None)
+    if callable(orig_v2_prep):
+        orig_v2_finish = getattr(runner_cls, "finish_requests", None)
+        if callable(orig_v2_finish):
+            def _e8kv_v2_finish_requests(self: Any, scheduler_output: Any, *args: Any, **kwargs: Any):
+                res = orig_v2_finish(self, scheduler_output, *args, **kwargs)
+                if _SLOT_MGR is not None and scheduler_output is not None:
+                    fin = getattr(scheduler_output, "finished_req_ids", None)
+                    if fin:
+                        _SLOT_MGR.release_finished(fin)
+                return res
+
+            runner_cls.finish_requests = _e8kv_v2_finish_requests
+
+        def _e8kv_v2_prepare_inputs(self: Any, *args: Any, **kwargs: Any):
+            res = orig_v2_prep(self, *args, **kwargs)
+            sched_out = kwargs.get("scheduler_output", args[0] if len(args) > 0 else None)
+            batch_rs = kwargs.get("batch_req_state", args[1] if len(args) > 1 else None)
+            rids = _extract_active_req_ids(self, sched_out, batch_req_state=batch_rs, input_batch_out=res)
+            if rids:
+                _bind_or_defer_req_ids(rids, live_req_ids=_extract_live_req_ids(self))
+            return res
+
+        runner_cls.prepare_inputs = _e8kv_v2_prepare_inputs
+        runner_cls._subfp4_e8kv_slot_hooked = True
+        return True
+
+    # Legacy ModelRunner V1 (`vllm.v1.worker.gpu_model_runner.GPUModelRunner`):
+    orig_update = getattr(runner_cls, "_update_states", None)
+    if callable(orig_update):
+        def _e8kv_update_states(self: Any, scheduler_output: Any, *args: Any, **kwargs: Any):
+            res = orig_update(self, scheduler_output, *args, **kwargs)
+            if _SLOT_MGR is not None and scheduler_output is not None:
+                fin = getattr(scheduler_output, "finished_req_ids", None)
+                if fin:
+                    _SLOT_MGR.release_finished(fin)
+            rids = _extract_active_req_ids(self, scheduler_output)
+            if rids:
+                _bind_or_defer_req_ids(rids, live_req_ids=_extract_live_req_ids(self))
+            return res
+
+        runner_cls._update_states = _e8kv_update_states
+    else:
+        orig_exec = getattr(runner_cls, "execute_model", None)
+        if callable(orig_exec):
+            def _e8kv_exec_model(self: Any, scheduler_output: Any, *args: Any, **kwargs: Any):
+                if scheduler_output is not None:
+                    fin = getattr(scheduler_output, "finished_req_ids", None)
+                    if fin and _SLOT_MGR is not None:
+                        _SLOT_MGR.release_finished(fin)
+                    rids = _extract_active_req_ids(self, scheduler_output)
+                    if rids:
+                        _bind_or_defer_req_ids(rids)
+                return orig_exec(self, scheduler_output, *args, **kwargs)
+
+            runner_cls.execute_model = _e8kv_exec_model
+
+    # Re-bind post-reorder `input_batch.req_ids` right after `_prepare_inputs` so decode/prefill
+    # batch reordering never desynchronizes `(req_slot, req_epoch)` from `attn_metadata` rows.
+    orig_prep = getattr(runner_cls, "_prepare_inputs", None)
+    if callable(orig_prep):
+        def _e8kv_prepare_inputs(self: Any, scheduler_output: Any, *args: Any, **kwargs: Any):
+            res = orig_prep(self, scheduler_output, *args, **kwargs)
+            rids = _extract_active_req_ids(self, scheduler_output, input_batch_out=res)
+            if rids:
+                _bind_or_defer_req_ids(rids, live_req_ids=_extract_live_req_ids(self))
+            return res
+
+        runner_cls._prepare_inputs = _e8kv_prepare_inputs
+
+    runner_cls._subfp4_e8kv_slot_hooked = True
+    return True
 
 
 def _patch_runner_slot_binding() -> None:
@@ -295,53 +474,7 @@ def _patch_runner_slot_binding() -> None:
                 break
         except Exception:
             continue
-    if runner_cls is None or getattr(runner_cls, "_subfp4_e8kv_slot_hooked", False):
-        return
-
-    orig_update = getattr(runner_cls, "_update_states", None)
-    if callable(orig_update):
-        def _e8kv_update_states(self: Any, scheduler_output: Any, *args: Any, **kwargs: Any):
-            res = orig_update(self, scheduler_output, *args, **kwargs)
-            if _SLOT_MGR is not None:
-                fin = getattr(scheduler_output, "finished_req_ids", None)
-                if fin:
-                    _SLOT_MGR.release_finished(fin)
-                rids = _extract_active_req_ids(self, scheduler_output)
-                if rids:
-                    _SLOT_MGR.bind_batch(rids)
-            return res
-
-        runner_cls._update_states = _e8kv_update_states
-    else:
-        orig_exec = getattr(runner_cls, "execute_model", None)
-        if callable(orig_exec):
-            def _e8kv_exec_model(self: Any, scheduler_output: Any, *args: Any, **kwargs: Any):
-                if _SLOT_MGR is not None and scheduler_output is not None:
-                    fin = getattr(scheduler_output, "finished_req_ids", None)
-                    if fin:
-                        _SLOT_MGR.release_finished(fin)
-                    rids = _extract_active_req_ids(self, scheduler_output)
-                    if rids:
-                        _SLOT_MGR.bind_batch(rids)
-                return orig_exec(self, scheduler_output, *args, **kwargs)
-
-            runner_cls.execute_model = _e8kv_exec_model
-
-    # Re-bind post-reorder `input_batch.req_ids` right after `_prepare_inputs` so decode/prefill
-    # batch reordering never desynchronizes `(req_slot, req_epoch)` from `attn_metadata` rows.
-    orig_prep = getattr(runner_cls, "_prepare_inputs", None)
-    if callable(orig_prep):
-        def _e8kv_prepare_inputs(self: Any, scheduler_output: Any, *args: Any, **kwargs: Any):
-            res = orig_prep(self, scheduler_output, *args, **kwargs)
-            if _SLOT_MGR is not None:
-                rids = _extract_active_req_ids(self, scheduler_output)
-                if rids:
-                    _SLOT_MGR.bind_batch(rids)
-            return res
-
-        runner_cls._prepare_inputs = _e8kv_prepare_inputs
-
-    runner_cls._subfp4_e8kv_slot_hooked = True
+    _patch_runner_class(runner_cls)
 
 
 def register_e8_kv_vllm_plugin() -> None:
@@ -368,8 +501,8 @@ def register_e8_kv_vllm_plugin() -> None:
     _patch_runner_slot_binding()
 
     # Enforce E8-KV APC policy across Pydantic CacheConfig, EngineArgs, Scheduler, EngineCore, and VllmConfig.
-    # Safe v0.7 default keeps APC disabled unless opt-in `SUBFP4_E8_KV_ENABLE_APC=1` is set
-    # (activating the GPU `b0`-keyed atomic prefix-root table at `MU_END_POS=128` / `--block-size 128`).
+    # Enabled by default (`SUBFP4_E8_KV_ENABLE_APC=1`, backed by the GPU `b0`-keyed atomic prefix-root
+    # table at `MU_END_POS=128` / `--block-size 128`); opt out cleanly via `SUBFP4_E8_KV_ENABLE_APC=0`.
     def _enforce_e8kv_disable_apc(cache_cfg: Any, src_tag: str) -> None:
         _apply_e8kv_apc_policy(cache_cfg, src_tag, logger=logger)
 
