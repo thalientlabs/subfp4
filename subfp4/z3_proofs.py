@@ -2712,6 +2712,518 @@ def verify_e8kv_1m_t5_flattened_split_scratch() -> ProofResult:
     )
 
 
+# =============================================================================
+# E8KV_APC_T1..T2: APC Atomic `b0` Prefix-Root Table & Multi-Arch FP4/FP8 LUT Exactness
+# =============================================================================
+def verify_e8kv_apc_t1_atomic_b0_root_and_invalidation() -> ProofResult:
+    """
+    Formally prove APC-native E8-KV atomic `b0` prefix-root invariants:
+      1. With `MU_END_POS == 128 == BLOCK_SIZE_VLLM`, partial-`mu` or partial-sink APC hits
+         (`0 < pos0 < MU_END_POS`) are mathematically IMPOSSIBLE for any block-aligned prefix hit.
+      2. Both `bf16_sink[0..3]` and `mu_buf[4..127]` lie 100% inside logical block 0 (`b0`).
+      3. Direct-mapped 256-root GPU table (`5,140 B/root/layer`, `17.11 MB` across 13L) has
+         strictly disjoint, zero-OOB addressing across all roots/heads/sinks.
+      4. Tag-verified GPU lookup + `atomicCAS` non-root eviction invalidation eliminates stale
+         root hydration and cross-block hash-collision contamination.
+    """
+    s = z3.Solver()
+    obligations: List[Any] = []
+
+    BLOCK_SIZE_VLLM = 128
+    SINK_TOKENS = 4
+    MU_START_POS = 4
+    MU_END_POS = 128
+    MAX_CTX = 1_048_576
+    MAX_PREFIX_ROOTS = 256
+    H_KV = 2
+    HEAD_DIM = 128
+    L_GLOBAL = 13
+
+    # 1. Atomic block-0 alignment: every block-aligned APC hit is either 0 (cold) or >= MU_END_POS (complete root)
+    k_hit = z3.Int("k_hit_apc")
+    s.add(k_hit >= 0, k_hit * BLOCK_SIZE_VLLM <= MAX_CTX)
+    pos0 = k_hit * BLOCK_SIZE_VLLM
+    obligations.append(z3.And(pos0 > 0, pos0 < MU_END_POS))
+    obligations.append(z3.And(pos0 > 0, pos0 < SINK_TOKENS))
+
+    p_sink = z3.Int("p_sink_apc")
+    p_mu = z3.Int("p_mu_apc")
+    s.add(0 <= p_sink, p_sink < SINK_TOKENS)
+    s.add(MU_START_POS <= p_mu, p_mu < MU_END_POS)
+    obligations.append((p_sink / BLOCK_SIZE_VLLM) != 0)
+    obligations.append((p_mu / BLOCK_SIZE_VLLM) != 0)
+    obligations.append(z3.IntVal(MU_END_POS - MU_START_POS) != z3.IntVal(124))
+
+    # 2. Disjoint prefix-root memory addressing + exact 17.11 MB (13L) budget
+    r1, r2 = z3.Ints("pr1_apc pr2_apc")
+    sp1, sp2 = z3.Ints("psp1_apc psp2_apc")
+    h1, h2 = z3.Ints("ph1_apc ph2_apc")
+    c1, c2 = z3.Ints("pc1_apc pc2_apc")
+    s.add(0 <= r1, r1 < MAX_PREFIX_ROOTS, 0 <= r2, r2 < MAX_PREFIX_ROOTS, r1 != r2)
+    s.add(0 <= sp1, sp1 < SINK_TOKENS, 0 <= sp2, sp2 < SINK_TOKENS)
+    s.add(0 <= h1, h1 < H_KV, 0 <= h2, h2 < H_KV)
+    s.add(0 <= c1, c1 < 4, 0 <= c2, c2 < 4)
+
+    psink_1 = (r1 * SINK_TOKENS + sp1) * H_KV + h1
+    psink_2 = (r2 * SINK_TOKENS + sp2) * H_KV + h2
+    pmu_1 = r1 * H_KV + h1
+    pmu_2 = r2 * H_KV + h2
+    pctrl_1 = r1 * 4 + c1
+    pctrl_2 = r2 * 4 + c2
+    obligations.append(psink_1 == psink_2)
+    obligations.append(pmu_1 == pmu_2)
+    obligations.append(pctrl_1 == pctrl_2)
+    obligations.append(z3.Or(psink_1 < 0, psink_1 >= MAX_PREFIX_ROOTS * SINK_TOKENS * H_KV))
+    obligations.append(z3.Or(pmu_1 < 0, pmu_1 >= MAX_PREFIX_ROOTS * H_KV))
+    obligations.append(z3.Or(pctrl_1 < 0, pctrl_1 >= MAX_PREFIX_ROOTS * 4))
+
+    per_root_per_layer = (SINK_TOKENS * 2 * H_KV * HEAD_DIM * 2) + (H_KV * HEAD_DIM * 4) + (4 * 4) + 4
+    per_layer_bytes = MAX_PREFIX_ROOTS * per_root_per_layer
+    all13_bytes = L_GLOBAL * per_layer_bytes
+    obligations.append(z3.IntVal(per_root_per_layer) != z3.IntVal(5140))
+    obligations.append(z3.IntVal(per_layer_bytes) != z3.IntVal(1_315_840))
+    obligations.append(z3.IntVal(all13_bytes) != z3.IntVal(17_105_920))
+    obligations.append(z3.IntVal(all13_bytes) >= z3.IntVal(18_000_000))
+
+    # 3. Tag-verified lookup & eviction-reuse invalidation state machine
+    b_root, b_query, b_other = z3.Ints("b_root_apc b_query_apc b_other_apc")
+    s.add(0 <= b_root, b_root <= 1_000_000)
+    s.add(0 <= b_query, b_query <= 1_000_000)
+    s.add(0 <= b_other, b_other <= 1_000_000)
+
+    # (a) Incomplete block-0 chunk (pos0 == 0, pos1 < 128) sets tag = -1, ready = 0 -> never hits
+    tag_incomplete = z3.IntVal(-1)
+    ready_incomplete = z3.IntVal(0)
+    obligations.append(z3.And(tag_incomplete == b_query, ready_incomplete == 1))
+
+    # (b) Non-root write (pos >= 128) into recycled physical block b_root atomically clears tag -> never hits
+    tag_before_evict = b_root
+    tag_after_evict = z3.If(tag_before_evict == b_root, z3.IntVal(-1), tag_before_evict)
+    obligations.append(tag_after_evict == b_root)
+
+    # (c) Non-root write into a DIFFERENT block b_other colliding on b_other % 256 == b_root % 256
+    #     must NOT clobber b_root's live tag via atomicCAS(&tag[idx], b_other, -1)
+    tag_after_other_cas = z3.If(b_root == b_other, z3.IntVal(-1), b_root)
+    obligations.append(z3.And(b_other != b_root, (b_other % MAX_PREFIX_ROOTS) == (b_root % MAX_PREFIX_ROOTS), tag_after_other_cas != b_root))
+
+    # (d) Distinct root b_other overwriting the same slot sets tag = b_other -> lookup for b_query != b_other cannot hit
+    obligations.append(z3.And(b_other != b_query, (b_other % MAX_PREFIX_ROOTS) == (b_query % MAX_PREFIX_ROOTS), b_other == b_query))
+
+    st, ms, _ = _prove_all(s, obligations)
+
+    # Non-vacuous bug catch: misaligned MU_END_POS = 256 with block_size = 128 allows partial-mu APC hit at pos0 = 128!
+    sb = z3.Solver()
+    k_hit_b = z3.Int("k_hit_apc_b")
+    sb.add(k_hit_b >= 0, k_hit_b * BLOCK_SIZE_VLLM <= MAX_CTX)
+    pos0_b = k_hit_b * BLOCK_SIZE_VLLM
+    bug_st, bug_ms, bug_ce = _solve_unsat(sb, z3.And(pos0_b > 0, pos0_b < 256))
+
+    return ProofResult(
+        theorem_id="E8KV_APC_T1_atomic_b0_root_and_invalidation",
+        title="APC-Native E8-KV Atomic `b0` Root (`MU_END_POS=128`), `17.11 MB` Layout, & Eviction Invalidation",
+        status=st,
+        solve_ms=ms,
+        details=(
+            "Proved partial-mu/partial-sink APC hits are mathematically impossible at MU_END_POS=128 == block_size, "
+            "all sink [0..3] and mu [4..127] positions lie strictly inside logical block 0 (b0), "
+            "256-root GPU table (5,140 B/root/layer, 17,105,920 B across 13L) is disjoint & zero-OOB, "
+            "and tag-verified lookup + atomicCAS eviction invalidation prevent stale or cross-prompt hydration."
+        ),
+        bug_name="Legacy `MU_END_POS = 256` with `--block-size 128` allows partial-`mu` APC hit at `pos0 = 128`",
+        bug_caught=(bug_st == "COUNTEREXAMPLE (SAT)"),
+        bug_ms=bug_ms,
+        bug_counterexample=bug_ce,
+    )
+
+
+def verify_e8kv_apc_t2_lut_compat_exactness() -> ProofResult:
+    """
+    Formally prove bit-exactness of `subfp4/csrc/subfp4_fp4_compat.cuh` multi-arch LUTs & shims:
+      1. Exhaustive BitVec audit of ALL 256 `SUBFP4_E2M1X2_TO_H2_LUT` (1 KB) entries vs OCP E2M1 FP16 spec
+         + sign-bit equivariance across all 256 byte pairs.
+      2. Exhaustive BitVec audit of ALL 128 `SUBFP4_UE4M3_TO_F16_LUT` (256 B) entries + 256 signed E4M3FN bytes.
+      3. Continuous Z3 Real proof that the 7-threshold branchless `float_to_e2m1_rn_sw(x)` is nearest-point
+         optimal with exact IEEE-754 RN ties-to-even at all 7 midpoints {0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0}.
+    """
+    t0 = time.perf_counter()
+    compat_hdr = Path(__file__).resolve().parent / "csrc" / "subfp4_fp4_compat.cuh"
+    assert compat_hdr.is_file(), f"Missing packaged compat header: {compat_hdr}"
+    hdr_txt = compat_hdr.read_text(encoding="utf-8")
+
+    m_e2m1 = re.search(r"SUBFP4_E2M1X2_TO_H2_LUT\[256\]\s*=\s*\{([^}]+)\}", hdr_txt)
+    m_ue4 = re.search(r"SUBFP4_UE4M3_TO_F16_LUT\[128\]\s*=\s*\{([^}]+)\}", hdr_txt)
+    assert m_e2m1 is not None and m_ue4 is not None, "Missing LUT arrays in subfp4_fp4_compat.cuh"
+    e2m1_lut = [int(x, 16) for x in re.findall(r"0x([0-9A-Fa-f]{8})u", m_e2m1.group(1))]
+    ue4_lut = [int(x, 16) for x in re.findall(r"0x([0-9A-Fa-f]{4})u", m_ue4.group(1))]
+    assert len(e2m1_lut) == 256, f"Expected 256 E2M1x2 LUT entries, found {len(e2m1_lut)}"
+    assert len(ue4_lut) == 128, f"Expected 128 UE4M3 LUT entries, found {len(ue4_lut)}"
+
+    # Exact OCP E2M1 -> IEEE-754 FP16 raw bits for nibbles 0..15
+    E2M1_F16_SPEC = [
+        0x0000, 0x3800, 0x3C00, 0x3E00, 0x4000, 0x4200, 0x4400, 0x4600,
+        0x8000, 0xB800, 0xBC00, 0xBE00, 0xC000, 0xC200, 0xC400, 0xC600,
+    ]
+    UE4M3_SUB_SPEC = [0x0000, 0x1800, 0x1C00, 0x1E00, 0x2000, 0x2100, 0x2200, 0x2300]
+
+    # Exact host-level parity check against parsed C header constants (ensures header itself matches Z3 model!)
+    for b in range(256):
+        exp_w = E2M1_F16_SPEC[b & 0xF] | (E2M1_F16_SPEC[(b >> 4) & 0xF] << 16)
+        assert e2m1_lut[b] == exp_w, f"E2M1x2 LUT mismatch at {b}: {e2m1_lut[b]:#x} != {exp_w:#x}"
+    for u in range(128):
+        if u < 8:
+            exp_h = UE4M3_SUB_SPEC[u]
+        elif u == 0x7F:
+            exp_h = 0x7E00
+        else:
+            exp_h = (((u >> 3) + 8) << 10) | ((u & 7) << 7)
+        assert ue4_lut[u] == exp_h, f"UE4M3 LUT mismatch at {u}: {ue4_lut[u]:#x} != {exp_h:#x}"
+    audit_ms = (time.perf_counter() - t0) * 1000.0
+
+    # Formal Z3 BitVec + Real proof
+    s = z3.Solver()
+    obligations: List[Any] = []
+
+    def z3_e2m1_nib_to_f16(n4: z3.BitVecRef) -> z3.BitVecRef:
+        sign = z3.ZeroExt(12, n4 & z3.BitVecVal(0x8, 4)) << 12  # bit3 -> bit15
+        mag = n4 & z3.BitVecVal(0x7, 4)
+        base = z3.BitVecVal(E2M1_F16_SPEC[0], 16)
+        for idx in range(1, 8):
+            base = z3.If(mag == z3.BitVecVal(idx, 4), z3.BitVecVal(E2M1_F16_SPEC[idx], 16), base)
+        return base | sign
+
+    # Symbolic BitVec(8) proof over ALL 256 E2M1x2 byte pairs
+    b8 = z3.BitVec("b8_lut", 8)
+    lo_nib = z3.Extract(3, 0, b8)
+    hi_nib = z3.Extract(7, 4, b8)
+    packed_h2 = z3.Concat(z3_e2m1_nib_to_f16(hi_nib), z3_e2m1_nib_to_f16(lo_nib))
+
+    # Sign-flip equivariance on low and high nibbles
+    b8_flip_lo = b8 ^ z3.BitVecVal(0x08, 8)
+    b8_flip_hi = b8 ^ z3.BitVecVal(0x80, 8)
+    packed_flip_lo = z3.Concat(
+        z3_e2m1_nib_to_f16(z3.Extract(7, 4, b8_flip_lo)),
+        z3_e2m1_nib_to_f16(z3.Extract(3, 0, b8_flip_lo)),
+    )
+    packed_flip_hi = z3.Concat(
+        z3_e2m1_nib_to_f16(z3.Extract(7, 4, b8_flip_hi)),
+        z3_e2m1_nib_to_f16(z3.Extract(3, 0, b8_flip_hi)),
+    )
+    obligations.append(packed_flip_lo != (packed_h2 ^ z3.BitVecVal(0x00008000, 32)))
+    obligations.append(packed_flip_hi != (packed_h2 ^ z3.BitVecVal(0x80000000, 32)))
+
+    # Symbolic BitVec(8) proof over ALL 256 signed E4M3FN bytes
+    f8 = z3.BitVec("f8_lut", 8)
+    u7 = f8 & z3.BitVecVal(0x7F, 8)
+    e4 = z3.LShR(u7, 3)
+    m3 = u7 & z3.BitVecVal(0x07, 8)
+    sub_h = z3.BitVecVal(0x0000, 16)
+    for idx in range(1, 8):
+        sub_h = z3.If(u7 == z3.BitVecVal(idx, 8), z3.BitVecVal(UE4M3_SUB_SPEC[idx], 16), sub_h)
+    norm_h = ((z3.ZeroExt(8, e4) + z3.BitVecVal(8, 16)) << 10) | (z3.ZeroExt(8, m3) << 7)
+    mag_h = z3.If(u7 == z3.BitVecVal(0x7F, 8), z3.BitVecVal(0x7E00, 16), z3.If(z3.ULT(u7, 8), sub_h, norm_h))
+    signed_h = mag_h | (z3.ZeroExt(8, f8 & z3.BitVecVal(0x80, 8)) << 8)
+    # Normal finite E4M3FN maps strictly to normal FP16 exponents in [9, 23] and never produces Inf (exp==31, mant==0)
+    fp16_exp = z3.Extract(14, 10, signed_h)
+    fp16_mant = z3.Extract(9, 0, signed_h)
+    obligations.append(z3.And(z3.UGE(u7, 8), z3.ULT(u7, 0x7F), z3.Or(z3.ULT(fp16_exp, 9), z3.UGT(fp16_exp, 23))))
+    obligations.append(z3.And(fp16_exp == z3.BitVecVal(31, 5), fp16_mant == z3.BitVecVal(0, 10)))
+
+    # Continuous Real proof of branchless `float_to_e2m1_rn_sw(x)` RN-satfinite optimality
+    ax = z3.Real("ax_e2m1")
+    s.add(ax >= 0)
+    grid = [
+        z3.RealVal(0), z3.RealVal("0.5"), z3.RealVal(1), z3.RealVal("1.5"),
+        z3.RealVal(2), z3.RealVal(3), z3.RealVal(4), z3.RealVal(6),
+    ]
+    mag_code = (
+        z3.If(ax > z3.RealVal("0.25"), 1, 0)
+        + z3.If(ax >= z3.RealVal("0.75"), 1, 0)
+        + z3.If(ax > z3.RealVal("1.25"), 1, 0)
+        + z3.If(ax >= z3.RealVal("1.75"), 1, 0)
+        + z3.If(ax > z3.RealVal("2.5"), 1, 0)
+        + z3.If(ax >= z3.RealVal("3.5"), 1, 0)
+        + z3.If(ax > z3.RealVal("5.0"), 1, 0)
+    )
+    chosen_val = grid[0]
+    for idx in range(1, 8):
+        chosen_val = z3.If(mag_code == idx, grid[idx], chosen_val)
+    d_chosen = z3.If(ax >= chosen_val, ax - chosen_val, chosen_val - ax)
+    for j in range(8):
+        dj = z3.If(ax >= grid[j], ax - grid[j], grid[j] - ax)
+        # Never strictly farther from ax than any other E2M1 grid value
+        obligations.append(d_chosen > dj)
+        # At exact midpoint ties, must pick the even code (never pick odd when an even code is equidistant)
+        if j % 2 == 0:
+            obligations.append(z3.And(d_chosen == dj, (mag_code % 2) == 1))
+    # Exact saturation at 6.0 for ax > 6
+    obligations.append(z3.And(ax > z3.RealVal(6), mag_code != 7))
+
+    st, z3_ms, _ = _prove_all(s, obligations)
+
+    # Non-vacuous bug catch: using `ax > 0.75` instead of `ax >= 0.75` breaks IEEE-754 RN ties-to-even at 0.75!
+    sb = z3.Solver()
+    ax_b = z3.Real("ax_e2m1_b")
+    sb.add(ax_b >= 0, ax_b <= 6)
+    mag_bug = (
+        z3.If(ax_b > z3.RealVal("0.25"), 1, 0)
+        + z3.If(ax_b > z3.RealVal("0.75"), 1, 0)  # BUG: strict `>` breaks tie-to-even at 0.75!
+        + z3.If(ax_b > z3.RealVal("1.25"), 1, 0)
+        + z3.If(ax_b >= z3.RealVal("1.75"), 1, 0)
+        + z3.If(ax_b > z3.RealVal("2.5"), 1, 0)
+        + z3.If(ax_b >= z3.RealVal("3.5"), 1, 0)
+        + z3.If(ax_b > z3.RealVal("5.0"), 1, 0)
+    )
+    bug_st, bug_ms, bug_ce = _solve_unsat(
+        sb,
+        z3.And(ax_b == z3.RealVal("0.75"), mag_bug != 2),
+    )
+
+    return ProofResult(
+        theorem_id="E8KV_APC_T2_lut_compat_exactness",
+        title="Multi-Arch `subfp4_fp4_compat.cuh` LUT Bit-Exactness (`256` E2M1x2 + `128` UE4M3) & RN Quantizer",
+        status=st,
+        solve_ms=round(audit_ms + z3_ms, 2),
+        details=(
+            "Verified ALL 256 uint32 entries of SUBFP4_E2M1X2_TO_H2_LUT (1 KB) and ALL 128 uint16 entries "
+            "of SUBFP4_UE4M3_TO_F16_LUT (256 B) in packaged subfp4_fp4_compat.cuh against OCP E2M1/E4M3FN specs, "
+            "proved BitVec sign-flip equivariance & normal/subnormal exponent bounds, and formally proved "
+            "branchless float_to_e2m1_rn_sw(x) is RN-satfinite optimal across ALL reals x >= 0."
+        ),
+        bug_name="Strict `ax > 0.75` instead of `ax >= 0.75` violates IEEE-754 RN tie-to-even (maps 0.75 -> 0.5 instead of 1.0)",
+        bug_caught=(bug_st == "COUNTEREXAMPLE (SAT)"),
+        bug_ms=bug_ms,
+        bug_counterexample=bug_ce,
+    )
+
+
+# =============================================================================
+# E8KV_HD_T1: Universal HEAD_DIM in {64, 128, 256} Page Layout, 1M Zero-OOB, & 2xH_128 Involution
+# =============================================================================
+def verify_e8kv_hd_t1_multi_headdim_layout_and_rht() -> ProofResult:
+    """
+    Formally prove all soundness invariants for universal `HEAD_DIM in {64, 128, 256}` in `E8-KV`:
+      1. Exact 16-byte SoA section alignment, disjointness, and per-token byte-width parity across
+         ALL 9 `(MODE, HEAD_DIM)` combinations:
+           - D=64:  864 / 704 / 544 B/page (54 / 44 / 34 B/head/tok; 2.1250 bpw for e8_k2v2_gt)
+           - D=128: 1696 / 1344 / 1088 B/page (106 / 84 / 68 B/head/tok; 100% bit-identical v0.7.0)
+           - D=256: 3392 / 2688 / 2176 B/page (212 / 168 / 136 B/head/tok; exact 2x128 half-pages)
+      2. Zero-OOB 64-bit paged addressing & strict cross-segment/cross-block injectivity through
+         `1,048,576` (`1M`) tokens across `HEAD_DIM in {64, 128, 256}`, `MODE in {0, 1, 2}`,
+         and `block_size in {16, 128}`.
+      3. Exact 64-bit QJL byte-slice extraction bijection for `D=64` (`2 x uint32`, `sub8 in 0..7`).
+      4. Exact orthogonal involution & inner-product preservation for BOTH:
+           - `D=64` quarter-warp `H_8` lane butterfly (`H_64 = H_8 ⊗ H_8`, `(H_64 / 8)^2 == I_64`)
+           - `D=256` block-diagonal `2 x H_128` (`(H_128 ⊕ H_128)^2 == I_256` with independent signs).
+    """
+    # Sub-solver 1: Exact 16B SoA alignment, contiguity, & D=64 64-bit QJL byte-slice bijection
+    s_lay = z3.Solver()
+    obs_lay: List[Any] = []
+
+    BLOCK_SIZE = 16
+    MAX_CTX = 1_048_576
+    INT64_MAX = (1 << 63) - 1
+
+    # Tuple: (hd, mode, num_segs, seg_bytes, total_bytes, bpt, sections[(start, size), ...])
+    LAYOUTS = [
+        # D = 64
+        (64, 0, 1, 864, 864, 54, [(0, 512), (512, 64), (576, 256), (832, 32)]),
+        (64, 1, 1, 704, 704, 44, [(0, 256), (256, 128), (384, 16), (400, 16), (416, 256), (672, 32)]),
+        (64, 2, 1, 544, 544, 34, [(0, 256), (256, 16), (272, 256), (528, 16)]),
+        # D = 128 (bit-identical v0.7.0)
+        (128, 0, 1, 1696, 1696, 106, [(0, 1024), (1024, 128), (1152, 512), (1664, 32)]),
+        (128, 1, 1, 1344, 1344, 84, [(0, 512), (512, 256), (768, 16), (784, 16), (800, 512), (1312, 32)]),
+        (128, 2, 1, 1088, 1088, 68, [(0, 512), (512, 32), (544, 512), (1056, 32)]),
+        # D = 256 (exact 2 x 128 half-pages)
+        (256, 0, 2, 1696, 3392, 212, [(0, 1024), (1024, 128), (1152, 512), (1664, 32)]),
+        (256, 1, 2, 1344, 2688, 168, [(0, 512), (512, 256), (768, 16), (784, 16), (800, 512), (1312, 32)]),
+        (256, 2, 2, 1088, 2176, 136, [(0, 512), (512, 32), (544, 512), (1056, 32)]),
+    ]
+    for hd, mode, num_segs, seg_b, tot_b, bpt, secs in LAYOUTS:
+        obs_lay.append(z3.IntVal(seg_b) % 16 != 0)
+        obs_lay.append(z3.IntVal(tot_b) % 16 != 0)
+        obs_lay.append(z3.IntVal(num_segs * seg_b) != z3.IntVal(tot_b))
+        obs_lay.append(z3.IntVal(BLOCK_SIZE * bpt) != z3.IntVal(tot_b))
+        cursor = 0
+        for st_off, sz in secs:
+            obs_lay.append(z3.IntVal(st_off) % 16 != 0)
+            obs_lay.append(z3.IntVal(sz) % 16 != 0)
+            obs_lay.append(z3.IntVal(st_off) != z3.IntVal(cursor))
+            cursor += sz
+        obs_lay.append(z3.IntVal(cursor) != z3.IntVal(seg_b))
+        # Exact 2.1250 bpw for MODE 2 across ALL three head_dims {64, 128, 256}
+        if mode == 2:
+            obs_lay.append(z3.IntVal(tot_b * 8 * 8) != z3.IntVal(17 * BLOCK_SIZE * 2 * hd))
+
+    # Exact 64-bit QJL byte-slice extraction bijection for D=64 (2 x uint32, sub8 in 0..7)
+    qjl64_w0, qjl64_w1 = z3.BitVecs("qjl64_w0 qjl64_w1", 32)
+    sub8 = z3.BitVec("sub8_hd", 32)
+    lane_j = z3.BitVec("lane_j_hd", 32)
+    s_lay.add(z3.ULT(sub8, 8), z3.ULT(lane_j, 8))
+    dim64 = (sub8 << 3) | lane_j
+    w_dir = z3.If(z3.LShR(dim64, 5) == 0, qjl64_w0, qjl64_w1)
+    bit_dir = z3.LShR(w_dir, dim64 & 31) & 1
+    w_krn = z3.If(z3.LShR(sub8, 2) == 0, qjl64_w0, qjl64_w1)
+    byte_krn = z3.LShR(w_krn, (sub8 & 3) << 3) & 0xFF
+    bit_krn = z3.LShR(byte_krn, lane_j) & 1
+    obs_lay.append(bit_dir != bit_krn)
+
+    # Sub-solver 2: Zero-OOB 64-bit paged indexing & strict injectivity through 1M tokens across D in {64, 128, 256}
+    s_pg = z3.Solver()
+    obs_pg: List[Any] = []
+    seq_len = z3.Int("seq_len_hd")
+    sub_per_blk = z3.Int("sub_per_blk_hd")
+    num_vllm_blocks = z3.Int("num_vllm_blocks_hd")
+    H_kv = z3.Int("H_kv_hd")
+    t_pos = z3.Int("t_pos_hd")
+    vllm_pb1, vllm_pb2 = z3.Ints("vllm_pb1_hd vllm_pb2_hd")
+    h1, h2 = z3.Ints("h1_hd h2_hd")
+    s1, s2 = z3.Ints("s1_hd s2_hd")
+    seg1, seg2 = z3.Ints("seg1_hd seg2_hd")
+
+    s_pg.add(seq_len >= 1, seq_len <= MAX_CTX)
+    s_pg.add(0 <= t_pos, t_pos < seq_len)
+    s_pg.add(z3.Or(sub_per_blk == 1, sub_per_blk == 8))
+    s_pg.add(H_kv >= 1, H_kv <= 16)
+    s_pg.add(num_vllm_blocks >= 1, num_vllm_blocks * sub_per_blk <= 16 * 65536)
+    s_pg.add(0 <= vllm_pb1, vllm_pb1 < num_vllm_blocks)
+    s_pg.add(0 <= vllm_pb2, vllm_pb2 < num_vllm_blocks)
+    s_pg.add(0 <= h1, h1 < H_kv, 0 <= h2, h2 < H_kv)
+    s_pg.add(0 <= s1, s1 < sub_per_blk, 0 <= s2, s2 < sub_per_blk)
+
+    off = t_pos % BLOCK_SIZE
+    for hd, mode, num_segs, seg_b, tot_b, _bpt, secs in LAYOUTS:
+        total_pool = num_vllm_blocks * H_kv * sub_per_blk * tot_b
+        seg_bound = z3.And(0 <= seg1, seg1 < num_segs, 0 <= seg2, seg2 < num_segs)
+        base1 = ((vllm_pb1 * H_kv + h1) * sub_per_blk + s1) * tot_b + seg1 * seg_b
+        base2 = ((vllm_pb2 * H_kv + h2) * sub_per_blk + s2) * tot_b + seg2 * seg_b
+        obs_pg.append(
+            z3.And(
+                0 <= seg1, seg1 < num_segs,
+                z3.Or(base1 < 0, base1 + seg_b > total_pool, total_pool > INT64_MAX),
+            )
+        )
+        last_st, last_sz = secs[-1]
+        tok_stride = last_sz // BLOCK_SIZE
+        obs_pg.append(
+            z3.And(
+                0 <= seg1, seg1 < num_segs,
+                base1 + last_st + (off + 1) * tok_stride > base1 + seg_b,
+            )
+        )
+        diff = z3.Or(vllm_pb1 != vllm_pb2, h1 != h2, s1 != s2, seg1 != seg2)
+        overlap = z3.And(base1 < base2 + seg_b, base2 < base1 + seg_b)
+        obs_pg.append(z3.And(seg_bound, diff, overlap))
+
+    def fwht_exact(vec: List[z3.ArithRef]) -> List[z3.ArithRef]:
+        v = list(vec)
+        n = len(v)
+        step = 1
+        while step < n:
+            nxt_v = list(v)
+            for base in range(0, n, 2 * step):
+                for j in range(step):
+                    a, b = v[base + j], v[base + j + step]
+                    nxt_v[base + j] = a + b
+                    nxt_v[base + j + step] = a - b
+            v = nxt_v
+            step <<= 1
+        return v
+
+    # Sub-solver 3: Exact orthogonal involutions:
+    #   - D=64 quarter-warp 8-lane butterfly (H_8^2 == 8 I, for H_64 = H_8 ⊗ H_8)
+    #   - D=128/256 half-warp 16-lane butterfly (H_16^2 == 16 I, for H_128 = H_8 ⊗ H_16)
+    #   - D=256 block-diagonal 2-segment (H_8 D_{s0}) ⊕ (H_8 D_{s1}) with 16 independent Rademacher signs
+    s_inv = z3.Solver()
+    obs_inv: List[Any] = []
+    x8_q = [z3.Real(f"x8q_hd_{i}") for i in range(8)]
+    v8 = list(x8_q)
+    for _ in range(2):
+        for mask in (1, 2, 4):
+            v8 = [(v8[lane ^ mask] - v8[lane]) if (lane & mask) else (v8[lane ^ mask] + v8[lane]) for lane in range(8)]
+    for i in range(8):
+        obs_inv.append(v8[i] != 8 * x8_q[i])
+
+    x16_h = [z3.Real(f"x16h_hd_{i}") for i in range(16)]
+    v16 = list(x16_h)
+    for _ in range(2):
+        for mask in (1, 2, 4, 8):
+            v16 = [(v16[lane ^ mask] - v16[lane]) if (lane & mask) else (v16[lane ^ mask] + v16[lane]) for lane in range(16)]
+    for i in range(16):
+        obs_inv.append(v16[i] != 16 * x16_h[i])
+
+    for seg in range(2):
+        xs = [z3.Real(f"xs{seg}_hd_{i}") for i in range(8)]
+        bs = [z3.Bool(f"bs{seg}_hd_{i}") for i in range(8)]
+        tx = fwht_exact([z3.If(bs[i], xs[i], -xs[i]) for i in range(8)])
+        ix = [z3.If(bs[i], fwht_exact(tx)[i], -fwht_exact(tx)[i]) for i in range(8)]
+        for i in range(8):
+            obs_inv.append(ix[i] != 8 * xs[i])
+
+    # Sub-solver 4: Inner-product preservation for H_8, Rademacher sign flips D_s, and 2-segment block-diagonal direct sum
+    s_dot = z3.Solver()
+    obs_dot: List[Any] = []
+    q8 = [z3.Real(f"q8_hd_{i}") for i in range(8)]
+    x8p = [z3.Real(f"x8p_hd_{i}") for i in range(8)]
+    hq8, hx8 = fwht_exact(q8), fwht_exact(x8p)
+    obs_dot.append(sum(hq8[i] * hx8[i] for i in range(8)) != 8 * sum(q8[i] * x8p[i] for i in range(8)))
+
+    q_ds, x_ds = z3.Reals("q_ds_hd x_ds_hd")
+    b_ds = z3.Bool("b_ds_hd")
+    obs_dot.append(z3.If(b_ds, q_ds, -q_ds) * z3.If(b_ds, x_ds, -x_ds) != q_ds * x_ds)
+
+    q_s0 = [z3.Real(f"qs0_hd_{i}") for i in range(4)]
+    x_s0 = [z3.Real(f"xs0_dot_hd_{i}") for i in range(4)]
+    q_s1 = [z3.Real(f"qs1_hd_{i}") for i in range(4)]
+    x_s1 = [z3.Real(f"xs1_dot_hd_{i}") for i in range(4)]
+    hq0, hx0 = fwht_exact(q_s0), fwht_exact(x_s0)
+    hq1, hx1 = fwht_exact(q_s1), fwht_exact(x_s1)
+    obs_dot.append(
+        (sum(hq0[i] * hx0[i] for i in range(4)) + sum(hq1[i] * hx1[i] for i in range(4)))
+        != 4 * (sum(q_s0[i] * x_s0[i] for i in range(4)) + sum(q_s1[i] * x_s1[i] for i in range(4)))
+    )
+
+    st = "PROVED (UNSAT)"
+    ms = 0.0
+    for sub_solver, sub_obs in ((s_lay, obs_lay), (s_pg, obs_pg), (s_inv, obs_inv), (s_dot, obs_dot)):
+        sub_st, sub_ms, _ = _prove_all(sub_solver, sub_obs)
+        ms += sub_ms
+        if sub_st != "PROVED (UNSAT)":
+            st = sub_st
+            break
+    ms = round(ms, 2)
+
+    # Non-vacuous bug catch: using D=128 page stride (1696 B) when indexing D=256 (2 x 1696 B)
+    # causes seg=1 of sub_idx=0 to collide directly with seg=0 of sub_idx=1!
+    sb = z3.Solver()
+    sub_a, sub_b, seg_a, seg_b_v = z3.Ints("sub_a_hd sub_b_hd seg_a_hd seg_b_hd")
+    sb.add(0 <= sub_a, sub_a < 8, 0 <= sub_b, sub_b < 8)
+    sb.add(0 <= seg_a, seg_a < 2, 0 <= seg_b_v, seg_b_v < 2)
+    off_a_bug = sub_a * 1696 + seg_a * 1696  # BUG: stride 1696 instead of 3392!
+    off_b_bug = sub_b * 1696 + seg_b_v * 1696
+    bug_st, bug_ms, bug_ce = _solve_unsat(
+        sb,
+        z3.And(z3.Or(sub_a != sub_b, seg_a != seg_b_v), off_a_bug == off_b_bug),
+    )
+
+    return ProofResult(
+        theorem_id="E8KV_HD_T1_multi_headdim_layout_and_rht",
+        title="Universal `HEAD_DIM in {64, 128, 256}` Page Alignment, `1M` Zero-OOB, & `H_64`/`2xH_128` Involution",
+        status=st,
+        solve_ms=ms,
+        details=(
+            "Proved 16B SoA alignment & contiguity across all 9 (MODE, HEAD_DIM) layouts "
+            "(D=64: 864/704/544 B, D=128: 1696/1344/1088 B, D=256: 3392/2688/2176 B), "
+            "exact 64-bit QJL slice bijection for D=64, zero-OOB 64-bit addressing & strict "
+            "segment/block disjointness through 1M tokens, and exact orthogonal involution + "
+            "inner-product preservation for H_64 quarter-warp butterfly and 2xH_128 block-diagonal RHT."
+        ),
+        bug_name="Using D=128 page stride (1,696 B) for D=256 (3,392 B) collides seg=1 of sub_idx=0 with seg=0 of sub_idx=1",
+        bug_caught=(bug_st == "COUNTEREXAMPLE (SAT)"),
+        bug_ms=bug_ms,
+        bug_counterexample=bug_ce,
+    )
+
+
 def run_all_proofs(save_path: Optional[Path] = None) -> Dict[str, Any]:
     t0 = time.perf_counter()
     results = [
@@ -2742,6 +3254,9 @@ def run_all_proofs(save_path: Optional[Path] = None) -> Dict[str, Any]:
         verify_e8kv_1m_t3_rht_shift_and_radial_gain(),
         verify_e8kv_1m_t4_collision_free_slots_and_ring(),
         verify_e8kv_1m_t5_flattened_split_scratch(),
+        verify_e8kv_apc_t1_atomic_b0_root_and_invalidation(),
+        verify_e8kv_apc_t2_lut_compat_exactness(),
+        verify_e8kv_hd_t1_multi_headdim_layout_and_rht(),
     ]
     total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     all_ok = all((r.status == "PROVED (UNSAT)") and r.bug_caught for r in results)

@@ -40,8 +40,6 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
-#include <cuda_fp8.h>
-#include <cuda_fp4.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -49,6 +47,7 @@
 
 #include "e8_lut_const.cuh"
 #include "e8_8b_lut_const.cuh"
+#include "subfp4_fp4_compat.cuh"
 
 namespace subfp4_mixed {
 
@@ -84,23 +83,15 @@ __device__ __forceinline__ uint32_t h2_to_u32(__half2 h) { uint32_t u; memcpy(&u
 __device__ __forceinline__ __nv_bfloat162 u32_to_bf162(uint32_t u) { __nv_bfloat162 b; memcpy(&b, &u, 4); return b; }
 
 __device__ __forceinline__ __half2 e2m1x2_to_h2_hw(uint32_t byte8) {
-    __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(byte8 & 0xFFu), __NV_E2M1);
-    __half2 h;
-    memcpy(&h, &hr, 4);
-    return h;
+    return subfp4_compat::e2m1x2_to_half2(byte8);
 }
 
 __device__ __forceinline__ __half2 e4m3x2_to_h2_hw(uint32_t u16) {
-    __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(u16 & 0xFFFFu), __NV_E4M3);
-    __half2 h;
-    memcpy(&h, &hr, 4);
-    return h;
+    return subfp4_compat::e4m3x2_to_half2(u16);
 }
 
 __device__ __forceinline__ float ue4m3_byte_to_float(uint32_t b) {
-    __nv_fp8_storage_t s = static_cast<__nv_fp8_storage_t>(b & 0x7Fu);
-    __half_raw hr = __nv_cvt_fp8_to_halfraw(s, __NV_E4M3);
-    return __half2float(__half(hr));
+    return subfp4_compat::ue4m3_to_float(static_cast<uint8_t>(b));
 }
 
 __device__ __forceinline__ void e2m1x8_to_mxf8f6f4_pair(uint32_t u, uint32_t &r_lo, uint32_t &r_hi) {
@@ -187,6 +178,8 @@ __device__ __forceinline__ void mma_sm120_mxf8f6f4_e2m1_e4m3(
           "f"(c0), "f"(c1), "f"(c2), "f"(c3),
           "r"(sfa), "r"(sfb),
           "n"(0), "n"(0), "n"(BYTE_ID_B), "n"(0));
+#else
+    d0 = c0; d1 = c1; d2 = c2; d3 = c3;
 #endif
 }
 
@@ -209,6 +202,8 @@ __device__ __forceinline__ void mma_sm120_mxf8f6f4_e4m3_e4m3(
           "f"(c0), "f"(c1), "f"(c2), "f"(c3),
           "r"(sfa), "r"(sfb),
           "n"(0), "n"(0), "n"(BYTE_ID_B), "n"(0));
+#else
+    d0 = c0; d1 = c1; d2 = c2; d3 = c3;
 #endif
 }
 
@@ -327,10 +322,8 @@ mixed_quant_mxfp8_kernel(
     }
 
     auto cvt4 = [&](float x0, float x1, float x2, float x3) -> uint32_t {
-        __nv_fp8x2_storage_t p01 = __nv_cvt_float2_to_fp8x2(
-            make_float2(x0 * inv_sf, x1 * inv_sf), __NV_SATFINITE, __NV_E4M3);
-        __nv_fp8x2_storage_t p23 = __nv_cvt_float2_to_fp8x2(
-            make_float2(x2 * inv_sf, x3 * inv_sf), __NV_SATFINITE, __NV_E4M3);
+        uint16_t p01 = subfp4_compat::float2_to_e4m3x2_satfinite(x0 * inv_sf, x1 * inv_sf);
+        uint16_t p23 = subfp4_compat::float2_to_e4m3x2_satfinite(x2 * inv_sf, x3 * inv_sf);
         return static_cast<uint32_t>(p01) | (static_cast<uint32_t>(p23) << 16);
     };
 
@@ -986,8 +979,8 @@ __device__ __forceinline__ uint32_t trellis_1mad_4x_e4m3(uint32_t w_cur, uint32_
     int c1 = trellis_1mad_c(__funnelshift_r(w_cur, w_nxt, 2 * (m_base + 1)));
     int c2 = trellis_1mad_c(__funnelshift_r(w_cur, w_nxt, 2 * (m_base + 2)));
     int c3 = trellis_1mad_c(__funnelshift_r(w_cur, w_nxt, 2 * (m_base + 3)));
-    __nv_fp8x2_storage_t p01 = __nv_cvt_float2_to_fp8x2(make_float2((float)c0, (float)c1), __NV_SATFINITE, __NV_E4M3);
-    __nv_fp8x2_storage_t p23 = __nv_cvt_float2_to_fp8x2(make_float2((float)c2, (float)c3), __NV_SATFINITE, __NV_E4M3);
+    uint16_t p01 = subfp4_compat::float2_to_e4m3x2_satfinite((float)c0, (float)c1);
+    uint16_t p23 = subfp4_compat::float2_to_e4m3x2_satfinite((float)c2, (float)c3);
     return static_cast<uint32_t>(p01) | (static_cast<uint32_t>(p23) << 16);
 }
 
@@ -2095,7 +2088,7 @@ e8_gs16_scattered_gemv_kernel(
 }
 
 template <int B_MAX>
-__global__ void __launch_bounds__(128, 8)
+__global__ void __launch_bounds__(128, (B_MAX == 1 ? 8 : 4))
 nvfp4_scattered_gemv_kernel(
     const uint2 * __restrict__ hot_q_u2,          // [n_hot, K/16] (8 B = 16 nibbles per GS=16 group)
     const uint8_t * __restrict__ hot_scales_ue,   // [n_hot, K/16]

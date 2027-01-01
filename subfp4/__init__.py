@@ -1,5 +1,5 @@
 """
-SubFP4 v0.7.0: Zero-Spill Blackwell Mixed-Codec E8/Trellis, 1M `E8-KV`, `TriFP4`, & `BiFP4` Serving Stack
+SubFP4 v0.8.0: Zero-Spill Multi-Arch Mixed-Codec E8/Trellis, 1M `E8-KV`, `TriFP4`, & `BiFP4` Serving Stack
 ===========================================================================================================
 Unified Blackwell inference stack covering consumer/workstation (`sm_120a`) and datacenter
 (`NVIDIA B300 sm_103a`) GPUs with automatic compute-capability and batch-size dispatch,
@@ -18,7 +18,7 @@ Unified Blackwell inference stack covering consumer/workstation (`sm_120a`) and 
 """
 from __future__ import annotations
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 __all__ = [
     "__version__",
@@ -72,11 +72,15 @@ __all__ = [
     "subfp4_lm_head_q4",
     "subfp4_lm_head_fp8",
     "E8KVCacheSideState",
+    "SUPPORTED_HEAD_DIMS",
+    "page_bytes",
+    "bytes_per_head_tok",
     "compile_e8_kv_lib",
     "choose_num_splits",
     "compute_max_bs_product",
     "clear_stream_scratch_cache",
     "e8_kv_build_tok_meta",
+    "e8_kv_rht_bf16",
     "e8_kv_rht128_bf16",
     "e8_kv_update_ctrl_and_mu",
     "e8_kv_store",
@@ -145,11 +149,15 @@ _E8_EXPORTS = frozenset({
 
 _E8_KV_EXPORTS = frozenset({
     "E8KVCacheSideState",
+    "SUPPORTED_HEAD_DIMS",
+    "page_bytes",
+    "bytes_per_head_tok",
     "compile_e8_kv_lib",
     "choose_num_splits",
     "compute_max_bs_product",
     "clear_stream_scratch_cache",
     "e8_kv_build_tok_meta",
+    "e8_kv_rht_bf16",
     "e8_kv_rht128_bf16",
     "e8_kv_update_ctrl_and_mu",
     "e8_kv_store",

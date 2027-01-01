@@ -60,7 +60,7 @@ from subfp4.vllm_plugin import (
 
 def test_v070_exports_csrc_and_8b_lut_header_parity() -> None:
     """Verify v0.7.0 exports, packaged csrc files, and bit-exact parity of `e8_8b_lut_const.cuh`."""
-    assert subfp4.__version__ == "0.7.0"
+    assert subfp4.__version__ == "0.8.0"
     assert PACKED_MUSE_MIXED_V2_FORMAT == "muse_mixed_v2"
     assert MIXED_CU_PATH.is_file()
     assert LUT8_PATH.is_file()
@@ -629,16 +629,18 @@ def test_1m_e8_kv_slots_flattened_scratch_and_z3_proofs() -> None:
     assert mgr.get_seq_slot_epoch(2) == (e_slot, e_epoch)
     assert mgr.get_seq_slot_epoch(3) == c_se
 
-    # 3. Full Z3 proof suite (27/27 UNSAT + 27/27 buggy mutations caught, incl. all 5 1M E8-KV theorems!)
+    # 3. Full Z3 proof suite (30/30 UNSAT + 30/30 buggy mutations caught, incl. 5 1M E8-KV + 2 APC/LUT + 1 Multi-HeadDim!)
     pytest.importorskip("z3")
     from subfp4.z3_proofs import run_all_proofs
 
     z3_rep = run_all_proofs()
     assert z3_rep["all_passed"] is True, z3_rep
-    assert z3_rep["proved_count"] == z3_rep["total_theorems"] == 27
-    assert z3_rep["bugs_caught_count"] == z3_rep["total_theorems"] == 27
+    assert z3_rep["proved_count"] == z3_rep["total_theorems"] == 30
+    assert z3_rep["bugs_caught_count"] == z3_rep["total_theorems"] == 30
     tids = [r["theorem_id"] for r in z3_rep["results"]]
     assert sum(1 for tid in tids if tid.startswith("E8KV_1M_T")) == 5, tids
+    assert sum(1 for tid in tids if tid.startswith("E8KV_APC_T")) == 2, tids
+    assert "E8KV_HD_T1_multi_headdim_layout_and_rht" in tids, tids
 
 
 def test_v070_public_hygiene_zero_internal_jargon() -> None:

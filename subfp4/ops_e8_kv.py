@@ -54,9 +54,11 @@ except Exception:
 
 E8_KV_CU_PATH = CSRC_DIR / "subfp4_e8_kv_sm120.cu"
 E8_LUT_CUH_PATH = CSRC_DIR / "e8_lut_const.cuh"
+FP4_COMPAT_CUH_PATH = CSRC_DIR / "subfp4_fp4_compat.cuh"
 
 BLOCK_SIZE = 16
 HEAD_DIM = 128
+SUPPORTED_HEAD_DIMS: Tuple[int, ...] = (64, 128, 256)
 PAGE_BYTES_K4V2 = 1696
 PAGE_BYTES_K2V2_QJL = 1344
 PAGE_BYTES_K2V2 = PAGE_BYTES_K2V2_QJL  # Backward-compatible alias
@@ -65,8 +67,10 @@ MU_SLOTS = 512  # Backward-compatible constant
 SINK_TOKENS = 4
 RECENT_TOKENS = 64
 MU_START_POS = 4
-MU_END_POS = 256
+MU_END_POS = 128  # Aligned to --block-size 128 for atomic block-0 APC prefix roots
 CTRL_STRIDE = 32  # 128 B exact per request slot per layer
+PROOT_CTRL_STRIDE = 4  # 16 B exact per prefix root per layer
+DEFAULT_MAX_PREFIX_ROOTS = 256
 
 CTRL_EPOCH = 0
 CTRL_MU_COUNT = 1
@@ -75,6 +79,12 @@ CTRL_SINK_MASK = 3
 CTRL_RING_LO = 4
 CTRL_RING_HI = 5
 CTRL_OWNED_B0 = 6
+
+PROOT_MU_COUNT = 0
+PROOT_MU_VALID = 1
+PROOT_SINK_MASK = 2
+PROOT_FLAGS = 3
+PROOT_FLAG_READY = 1
 
 MODE_NAME_TO_ID = {
     "k4v2_nvfp4_e8": 0,
@@ -100,27 +110,175 @@ MODE_ID_TO_PAGE_BYTES = {
 }
 MODE_ID_TO_BYTES_PER_HEAD_TOK = {0: 106, 1: 84, 2: 68}
 
+PAGE_BYTES_BY_MODE_HEAD_DIM: Dict[Tuple[int, int], int] = {
+    (0, 64): 864,
+    (1, 64): 704,
+    (2, 64): 544,
+    (0, 128): 1696,
+    (1, 128): 1344,
+    (2, 128): 1088,
+    (0, 256): 3392,
+    (1, 256): 2688,
+    (2, 256): 2176,
+}
+
+
+def validate_head_dim(head_dim: int) -> int:
+    hd = int(head_dim)
+    if hd not in SUPPORTED_HEAD_DIMS:
+        raise ValueError(
+            f"[SubFP4 E8-KV] Unsupported head_dim={hd}; expected one of {SUPPORTED_HEAD_DIMS}."
+        )
+    return hd
+
+
+def _resolve_mode_id(mode: str | int) -> int:
+    if isinstance(mode, int):
+        if mode not in (0, 1, 2):
+            raise ValueError(f"[SubFP4 E8-KV] Unsupported mode_id={mode}; expected 0, 1, or 2.")
+        return int(mode)
+    if mode not in MODE_NAME_TO_ID:
+        raise ValueError(f"[SubFP4 E8-KV] Unsupported mode={mode!r}; expected one of {sorted(MODE_NAME_TO_ID)}.")
+    return MODE_NAME_TO_ID[mode]
+
+
+def page_bytes(mode: str | int, head_dim: int = HEAD_DIM) -> int:
+    """Return exact 16-byte-aligned 16-token sub-block page size for `(mode, head_dim)`."""
+    mid = _resolve_mode_id(mode)
+    hd = validate_head_dim(head_dim)
+    return PAGE_BYTES_BY_MODE_HEAD_DIM[(mid, hd)]
+
+
+def bytes_per_head_tok(mode: str | int, head_dim: int = HEAD_DIM) -> int:
+    """Return exact compressed KV cache bytes per head per token (`page_bytes // 16`)."""
+    pb = page_bytes(mode, head_dim)
+    assert pb % BLOCK_SIZE == 0
+    return pb // BLOCK_SIZE
+
+
+def page_layout_offsets(mode: str | int, head_dim: int = HEAD_DIM) -> Dict[str, int]:
+    """Return exact 16B-aligned SoA page layout offsets matching `subfp4_e8_kv_sm120.cu`."""
+    mid = _resolve_mode_id(mode)
+    hd = validate_head_dim(head_dim)
+    seg_dim = 64 if hd == 64 else 128
+    num_segs = 2 if hd == 256 else 1
+    seg_pb = PAGE_BYTES_BY_MODE_HEAD_DIM[(mid, seg_dim)]
+    pb = num_segs * seg_pb
+
+    if mid == 0:
+        k_sf_off = 512 if seg_dim == 64 else 1024
+        v_e8_off = 576 if seg_dim == 64 else 1152
+        v_sf_off = 832 if seg_dim == 64 else 1664
+        out = {
+            "head_dim": hd,
+            "seg_dim": seg_dim,
+            "num_segs": num_segs,
+            "seg_page_bytes": seg_pb,
+            "page_bytes": pb,
+            "bytes_per_head_tok": pb // BLOCK_SIZE,
+            "k_off": 0,
+            "k_sf_off": k_sf_off,
+            "v_e8_off": v_e8_off,
+            "v_sf_off": v_sf_off,
+            "k_sf_bytes_per_tok": seg_dim // 16,
+            "v_sf_bytes_per_tok": 2,
+        }
+    elif mid == 1:
+        k_qjl_off = 256 if seg_dim == 64 else 512
+        k_sf_off = 384 if seg_dim == 64 else 768
+        k_gam_off = 400 if seg_dim == 64 else 784
+        v_e8_off = 416 if seg_dim == 64 else 800
+        v_sf_off = 672 if seg_dim == 64 else 1312
+        out = {
+            "head_dim": hd,
+            "seg_dim": seg_dim,
+            "num_segs": num_segs,
+            "seg_page_bytes": seg_pb,
+            "page_bytes": pb,
+            "bytes_per_head_tok": pb // BLOCK_SIZE,
+            "k_off": 0,
+            "k_qjl_off": k_qjl_off,
+            "k_sf_off": k_sf_off,
+            "k_gam_off": k_gam_off,
+            "v_e8_off": v_e8_off,
+            "v_sf_off": v_sf_off,
+            "k_sf_bytes_per_tok": 1,
+            "v_sf_bytes_per_tok": 2,
+        }
+    else:
+        k_sf_off = 256 if seg_dim == 64 else 512
+        v_e8_off = 272 if seg_dim == 64 else 544
+        v_sf_off = 528 if seg_dim == 64 else 1056
+        out = {
+            "head_dim": hd,
+            "seg_dim": seg_dim,
+            "num_segs": num_segs,
+            "seg_page_bytes": seg_pb,
+            "page_bytes": pb,
+            "bytes_per_head_tok": pb // BLOCK_SIZE,
+            "k_off": 0,
+            "k_sf_off": k_sf_off,
+            "v_e8_off": v_e8_off,
+            "v_sf_off": v_sf_off,
+            "k_sf_bytes_per_tok": 1 if hd == 64 else 2,
+            "v_sf_bytes_per_tok": 1 if hd == 64 else 2,
+        }
+    return out
+
+
+def _fwht_last_dim_cpu(x: torch.Tensor) -> torch.Tensor:
+    """Exact orthonormal Sylvester FWHT along the last power-of-2 dimension."""
+    d = int(x.shape[-1])
+    y = x.float().reshape(-1, d).clone()
+    step = 1
+    while step < d:
+        y = y.view(-1, d // (2 * step), 2, step)
+        a = y[:, :, 0, :].clone()
+        b = y[:, :, 1, :].clone()
+        y[:, :, 0, :] = a + b
+        y[:, :, 1, :] = a - b
+        y = y.reshape(-1, d)
+        step <<= 1
+    return (y * (1.0 / math.sqrt(float(d)))).reshape(x.shape)
+
+
+def rht_e8kv_cpu(
+    x: torch.Tensor,
+    signs: Optional[torch.Tensor] = None,
+    inverse: bool = False,
+) -> torch.Tensor:
+    """
+    Exact CPU reference for E8-KV orthogonal RHT across `HEAD_DIM in {64, 128, 256}`:
+      - `D=64`:  `H_64`
+      - `D=128`: `H_128`
+      - `D=256`: block-diagonal `2 x H_128` (exact orthogonal involution!)
+    Forward (`inverse=False`): `H(x * signs)`. Inverse (`inverse=True`): `H(x) * signs`.
+    """
+    d = validate_head_dim(int(x.shape[-1]))
+    seg_dim = 64 if d == 64 else 128
+    num_segs = 2 if d == 256 else 1
+    y = x.float()
+    s = signs.float().view((1,) * (y.ndim - 1) + (d,)) if signs is not None else None
+    if not inverse and s is not None:
+        y = y * s
+    y = y.reshape(*x.shape[:-1], num_segs, seg_dim)
+    y = _fwht_last_dim_cpu(y).reshape(x.shape)
+    if inverse and s is not None:
+        y = y * s
+    return y.to(dtype=x.dtype)
+
+
 EXPECTED_KERNEL_SUBSTRINGS = [
     "e8_kv_build_tok_meta_kernel",
     "e8_kv_update_ctrl_and_mu_kernel",
-    "e8_kv_store_kernelILi0",
-    "e8_kv_store_kernelILi1",
-    "e8_kv_store_kernelILi2",
-    "e8_kv_prep_q_kernelILi0",
-    "e8_kv_prep_q_kernelILi1",
-    "e8_kv_prep_q_kernelILi2",
-    "e8_kv_flash_decode_split_kernelILi0",
-    "e8_kv_flash_decode_split_kernelILi1",
-    "e8_kv_flash_decode_split_kernelILi2",
-    "e8_kv_splitk_reduce_kernel",
-    "e8_kv_dequant_range_kernelILi0",
-    "e8_kv_dequant_range_kernelILi1",
-    "e8_kv_dequant_range_kernelILi2",
-    "e8_kv_dequant_rot_range_kernelILi0",
-    "e8_kv_dequant_rot_range_kernelILi1",
-    "e8_kv_dequant_rot_range_kernelILi2",
-    "e8_kv_rht128_bf16_kernel",
     "e8_kv_fork_req_slot_kernel",
+    *[f"e8_kv_splitk_reduce_kernelILi{hd}EE" for hd in SUPPORTED_HEAD_DIMS],
+    *[f"e8_kv_rht_bf16_kernelILi{hd}EE" for hd in SUPPORTED_HEAD_DIMS],
+    *[f"e8_kv_store_kernelILi{m}ELi{hd}EE" for m in (0, 1, 2) for hd in SUPPORTED_HEAD_DIMS],
+    *[f"e8_kv_prep_q_kernelILi{m}ELi{hd}EE" for m in (0, 1, 2) for hd in SUPPORTED_HEAD_DIMS],
+    *[f"e8_kv_flash_decode_split_kernelILi{m}ELi{hd}EE" for m in (0, 1, 2) for hd in SUPPORTED_HEAD_DIMS],
+    *[f"e8_kv_dequant_range_kernelILi{m}ELi{hd}EE" for m in (0, 1, 2) for hd in SUPPORTED_HEAD_DIMS],
+    *[f"e8_kv_dequant_rot_range_kernelILi{m}ELi{hd}EE" for m in (0, 1, 2) for hd in SUPPORTED_HEAD_DIMS],
 ]
 
 _LIB_CACHE: Dict[str, ctypes.CDLL] = {}
@@ -128,23 +286,33 @@ _PTXAS_REPORT_CACHE: Dict[str, Dict[str, Any]] = {}
 _DEFAULT_LIB_SINGLETON: Optional[Tuple[ctypes.CDLL, Dict[str, Any]]] = None
 _SM_COUNT_CACHE: Dict[int, int] = {}
 _M1_TABLE_CACHE: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
-_LAYER_CONST_CACHE: Dict[Tuple[str, int, bool], Dict[str, Any]] = {}
-_STREAM_SCRATCH_CACHE: Dict[Tuple[str, int], Dict[str, Any]] = {}
+_LAYER_CONST_CACHE: Dict[Tuple[str, int, bool, int], Dict[str, Any]] = {}
+_STREAM_SCRATCH_CACHE: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
 
 
 def _ptr(t: Optional[torch.Tensor]) -> int:
     return int(t.data_ptr()) if t is not None else 0
 
 
-def _detect_sm_arch(device: Optional[int] = None) -> str:
-    dev = torch.cuda.current_device() if device is None else int(device)
-    major, minor = torch.cuda.get_device_capability(dev)
-    if major >= 12:
-        return "120a"
-    if major == 10 and minor >= 3:
-        return "103a"
-    if major == 10:
-        return "100a"
+def _detect_sm_arch(
+    device: Optional[int] = None,
+    *,
+    capability: Optional[Tuple[int, int]] = None,
+) -> str:
+    """
+    Detect CUDA compile target for E8-KV (`subfp4_e8_kv_sm120.cu`):
+      - Uses standard Ampere `sm_80`+ FP16 Tensor Core MMA + `ldmatrix` (zero `a`-suffix PTX),
+        paired with `subfp4_fp4_compat.cuh` LUT shims on `< sm_100` / `< sm_89`.
+      - Emits plain `f"{major}{minor}"` (`80`, `86`, `89`, `90`, `100`, `103`, `120`, `121`)
+        so DGX Spark GB10 (`sm_121`) never hits chip-locked `sm_120a` cubin errors.
+    """
+    if capability is not None:
+        major, minor = int(capability[0]), int(capability[1])
+    else:
+        dev = torch.cuda.current_device() if device is None else int(device)
+        major, minor = torch.cuda.get_device_capability(dev)
+    if major < 8:
+        raise RuntimeError(f"SubFP4 E8-KV requires NVIDIA Ampere or newer (sm_80+), got sm_{major}{minor}")
     return f"{major}{minor}"
 
 
@@ -237,7 +405,9 @@ def _configure_cdll_argtypes(lib: ctypes.CDLL) -> None:
     lib.e8_kv_build_tok_meta_launch.restype = None
 
     lib.e8_kv_update_ctrl_and_mu_launch.argtypes = [
-        vp, vp, vp, vp, vp, vp, vp, ci, ci, ci, ci, ci, vp, vp, vp,
+        vp, vp, vp, vp, vp, vp, vp,
+        ci, ci, ci, ci, ci, ci, ci,
+        vp, vp, vp, vp, vp, vp, vp, vp, vp, vp,
     ]
     lib.e8_kv_update_ctrl_and_mu_launch.restype = None
 
@@ -247,7 +417,8 @@ def _configure_cdll_argtypes(lib: ctypes.CDLL) -> None:
         vp, vp, vp, vp, vp, vp, ci,
         vp, vp,
         vp, vp, vp, vp,
-        ci, ci, ci, ci, ci, ci, vp,
+        vp, vp, vp,
+        ci, ci, ci, ci, ci, ci, ci, ci, vp,
     ]
     lib.e8_kv_store_launch.restype = None
 
@@ -260,7 +431,7 @@ def _configure_cdll_argtypes(lib: ctypes.CDLL) -> None:
         vp,
         vp, vp, vp,
         vp, vp, vp, vp,
-        ci, ci, ci, ci, ci, ci, ci, ci, cf, ci, vp,
+        ci, ci, ci, ci, ci, ci, ci, ci, cf, ci, ci, vp,
     ]
     lib.e8_kv_flash_decode_launch.restype = ci
 
@@ -270,7 +441,7 @@ def _configure_cdll_argtypes(lib: ctypes.CDLL) -> None:
         vp, vp, vp,
         vp, vp,
         vp, vp, vp, vp,
-        vp, vp, vp, ci, vp,
+        vp, vp, vp, ci, ci, vp,
     ]
     lib.e8_kv_dequant_range_launch.restype = None
 
@@ -282,14 +453,17 @@ def _configure_cdll_argtypes(lib: ctypes.CDLL) -> None:
         vp, vp, vp, vp,
         vp,
         vp, vp, vp, vp,
-        ci, vp,
+        ci, ci, vp,
     ]
     lib.e8_kv_dequant_rot_range_launch.restype = None
+
+    lib.e8_kv_rht_bf16_launch.argtypes = [vp, vp, vp, ci64, ci, ci, vp]
+    lib.e8_kv_rht_bf16_launch.restype = None
 
     lib.e8_kv_rht128_bf16_launch.argtypes = [vp, vp, vp, ci64, ci, vp]
     lib.e8_kv_rht128_bf16_launch.restype = None
 
-    lib.e8_kv_fork_req_slot_launch.argtypes = [ci, ci, ci, ci, vp, vp, vp, vp, vp]
+    lib.e8_kv_fork_req_slot_launch.argtypes = [ci, ci, ci, ci, ci, vp, vp, vp, vp, vp]
     lib.e8_kv_fork_req_slot_launch.restype = None
 
 
@@ -307,8 +481,9 @@ def compile_e8_kv_lib(
     if not E8_KV_CU_PATH.is_file():
         raise FileNotFoundError(f"Missing packaged CUDA source: {E8_KV_CU_PATH}")
     deps: List[Path] = [E8_KV_CU_PATH]
-    if E8_LUT_CUH_PATH.is_file():
-        deps.append(E8_LUT_CUH_PATH)
+    for hdr in (E8_LUT_CUH_PATH, FP4_COMPAT_CUH_PATH):
+        if hdr.is_file():
+            deps.append(hdr)
 
     compile_flags = ["-O3", "--use_fast_math", "--ptxas-options=-v", f"-I{CSRC_DIR}"]
     key = _compute_so_build_key(deps, arch, compile_flags)
@@ -422,9 +597,14 @@ def get_m1_lookup_tables(device: torch.device) -> Tuple[torch.Tensor, torch.Tens
 
 
 def get_layer_rht_qjl_constants(
-    layer_idx: int, device: torch.device, need_qjl: bool = True
+    layer_idx: int,
+    device: torch.device,
+    need_qjl: bool = True,
+    head_dim: int = HEAD_DIM,
 ) -> Dict[str, Any]:
-    key = (str(device), int(layer_idx), bool(need_qjl))
+    hd = validate_head_dim(head_dim)
+    qjl_dim = 64 if hd == 64 else 128
+    key = (str(device), int(layer_idx), bool(need_qjl), hd)
     if key in _LAYER_CONST_CACHE:
         return _LAYER_CONST_CACHE[key]
 
@@ -435,24 +615,26 @@ def get_layer_rht_qjl_constants(
     def _rht_signs(seed: int) -> torch.Tensor:
         g = torch.Generator(device="cpu")
         g.manual_seed(seed)
-        bits = torch.randint(0, 2, (HEAD_DIM,), generator=g, dtype=torch.int8)
+        bits = torch.randint(0, 2, (hd,), generator=g, dtype=torch.int8)
         return torch.where(bits == 0, -1.0, 1.0).to(device=device, dtype=torch.float32).contiguous()
 
     s_mat = s_t_mat = s_bf16 = None
     if need_qjl:
         g_q = torch.Generator(device="cpu")
         g_q.manual_seed(qjl_seed)
-        gauss = torch.randn((HEAD_DIM, HEAD_DIM), generator=g_q, dtype=torch.float32)
+        gauss = torch.randn((qjl_dim, qjl_dim), generator=g_q, dtype=torch.float32)
         q_mat, r_mat = torch.linalg.qr(gauss)
         diag_sign = torch.sign(torch.diag(r_mat))
         diag_sign = torch.where(diag_sign == 0, torch.ones_like(diag_sign), diag_sign)
-        s_mat = ((q_mat * diag_sign.unsqueeze(0)) * math.sqrt(float(HEAD_DIM))).to(
+        s_mat = ((q_mat * diag_sign.unsqueeze(0)) * math.sqrt(float(qjl_dim))).to(
             device=device, dtype=torch.float32
         ).contiguous()
         s_t_mat = s_mat.T.contiguous()
         s_bf16 = s_mat.to(torch.bfloat16).contiguous()
 
     consts = {
+        "head_dim": hd,
+        "qjl_dim": qjl_dim,
         "rht_signs_k": _rht_signs(seed_k),
         "rht_signs_v": _rht_signs(seed_v),
         "qjl_s": s_mat,
@@ -483,20 +665,22 @@ def compute_max_bs_product(max_b: int, max_seq_len: int, H_kv: int = 2, sm_count
     return max(b * choose_num_splits(b, max_seq_len, H_kv, sm_count) for b in range(1, max(1, int(max_b)) + 1))
 
 
-def _get_stream_scratch(device: torch.device) -> Dict[str, Any]:
+def _get_stream_scratch(device: torch.device, head_dim: int = HEAD_DIM) -> Dict[str, Any]:
+    hd = validate_head_dim(head_dim)
     stream_id = int(torch.cuda.current_stream(device).cuda_stream) if device.type == "cuda" else 0
-    k = (str(device), stream_id)
+    k = (str(device), stream_id, hd)
     sc = _STREAM_SCRATCH_CACHE.get(k)
     if sc is None and device.type == "cuda" and torch.cuda.is_current_stream_capturing():
         def_id = int(torch.cuda.default_stream(device).cuda_stream)
-        sc = _STREAM_SCRATCH_CACHE.get((str(device), def_id))
+        sc = _STREAM_SCRATCH_CACHE.get((str(device), def_id, hd))
         if sc is None:
-            for (d_str, _sid), cand in _STREAM_SCRATCH_CACHE.items():
-                if d_str == str(device) and cand.get("partial_o") is not None:
+            for (d_str, _sid, c_hd), cand in _STREAM_SCRATCH_CACHE.items():
+                if d_str == str(device) and c_hd == hd and cand.get("partial_o") is not None:
                     sc = cand
                     break
     if sc is None:
         sc = {
+            "head_dim": hd,
             "max_b": 0,
             "max_hq": 0,
             "prod_cap": 0,
@@ -554,23 +738,31 @@ class E8KVCacheSideState:
         enable_mu_centering: Optional[bool] = None,
         max_reqs: int = 16,
         center_start_pos: int = MU_END_POS,
+        max_prefix_roots: int = DEFAULT_MAX_PREFIX_ROOTS,
+        head_dim: int = HEAD_DIM,
     ) -> None:
         self.layer_idx = int(layer_idx)
         self.H_kv = int(H_kv)
+        self.head_dim = validate_head_dim(head_dim)
+        self.qjl_dim = 64 if self.head_dim == 64 else 128
         self.mode_id = MODE_NAME_TO_ID[mode]
         self.mode_name = MODE_ID_TO_NAME[self.mode_id]
-        self.page_bytes = MODE_ID_TO_PAGE_BYTES[self.mode_id]
+        self.page_bytes = page_bytes(self.mode_id, self.head_dim)
+        self.bytes_per_head_tok = bytes_per_head_tok(self.mode_id, self.head_dim)
         self.max_reqs = max(1, int(max_reqs))
+        self.max_prefix_roots = max(0, int(max_prefix_roots))
         self.device = torch.device(device)
         self.enable_bf16_window = bool(enable_bf16_window)
         if enable_mu_centering is None:
             self.enable_mu_centering = self.mode_id in (1, 2)
         else:
-            self.enable_mu_centering = bool(enable_mu_centering) and (self.mode_id in (1, 2))
+            self.enable_mu_centering = bool(enable_mu_centering)
         self.center_start_pos = int(center_start_pos)
 
         need_qjl = self.mode_id == 1
-        consts = get_layer_rht_qjl_constants(self.layer_idx, self.device, need_qjl=need_qjl)
+        consts = get_layer_rht_qjl_constants(
+            self.layer_idx, self.device, need_qjl=need_qjl, head_dim=self.head_dim
+        )
         self.rht_signs_k = consts["rht_signs_k"]
         self.rht_signs_v = consts["rht_signs_v"]
         self.qjl_s = consts["qjl_s"]
@@ -579,7 +771,7 @@ class E8KVCacheSideState:
         self.m1_keys, self.m1_codes = get_m1_lookup_tables(self.device)
 
         if self.enable_mu_centering:
-            self.mu_buf = torch.zeros((self.max_reqs, H_kv, HEAD_DIM), dtype=torch.float32, device=self.device)
+            self.mu_buf = torch.zeros((self.max_reqs, H_kv, self.head_dim), dtype=torch.float32, device=self.device)
         else:
             self.mu_buf = None
 
@@ -589,13 +781,43 @@ class E8KVCacheSideState:
         self.ctrl[:, CTRL_OWNED_B0] = -1
 
         if self.enable_bf16_window:
-            self.bf16_sink_k = torch.empty((self.max_reqs, SINK_TOKENS, H_kv, HEAD_DIM), dtype=torch.bfloat16, device=self.device)
-            self.bf16_sink_v = torch.empty((self.max_reqs, SINK_TOKENS, H_kv, HEAD_DIM), dtype=torch.bfloat16, device=self.device)
-            self.bf16_recent_k = torch.empty((self.max_reqs, RECENT_TOKENS, H_kv, HEAD_DIM), dtype=torch.bfloat16, device=self.device)
-            self.bf16_recent_v = torch.empty((self.max_reqs, RECENT_TOKENS, H_kv, HEAD_DIM), dtype=torch.bfloat16, device=self.device)
+            self.bf16_sink_k = torch.empty((self.max_reqs, SINK_TOKENS, H_kv, self.head_dim), dtype=torch.bfloat16, device=self.device)
+            self.bf16_sink_v = torch.empty((self.max_reqs, SINK_TOKENS, H_kv, self.head_dim), dtype=torch.bfloat16, device=self.device)
+            self.bf16_recent_k = torch.empty((self.max_reqs, RECENT_TOKENS, H_kv, self.head_dim), dtype=torch.bfloat16, device=self.device)
+            self.bf16_recent_v = torch.empty((self.max_reqs, RECENT_TOKENS, H_kv, self.head_dim), dtype=torch.bfloat16, device=self.device)
         else:
             self.bf16_sink_k = self.bf16_sink_v = None
             self.bf16_recent_k = self.bf16_recent_v = None
+
+        # Lightweight physical-block `b0`-keyed GPU Prefix-Root Table (~17.11 MB across 13 layers @ 256 roots, D=128)
+        if self.max_prefix_roots > 0:
+            self.prefix_root_tag: Optional[torch.Tensor] = torch.full(
+                (self.max_prefix_roots,), -1, dtype=torch.int32, device=self.device
+            )
+            self.prefix_root_ctrl: Optional[torch.Tensor] = torch.zeros(
+                (self.max_prefix_roots, PROOT_CTRL_STRIDE), dtype=torch.int32, device=self.device
+            )
+            if self.enable_mu_centering:
+                self.prefix_root_mu: Optional[torch.Tensor] = torch.zeros(
+                    (self.max_prefix_roots, H_kv, self.head_dim), dtype=torch.float32, device=self.device
+                )
+            else:
+                self.prefix_root_mu = None
+            if self.enable_bf16_window:
+                self.prefix_root_sink_k: Optional[torch.Tensor] = torch.empty(
+                    (self.max_prefix_roots, SINK_TOKENS, H_kv, self.head_dim), dtype=torch.bfloat16, device=self.device
+                )
+                self.prefix_root_sink_v: Optional[torch.Tensor] = torch.empty(
+                    (self.max_prefix_roots, SINK_TOKENS, H_kv, self.head_dim), dtype=torch.bfloat16, device=self.device
+                )
+            else:
+                self.prefix_root_sink_k = self.prefix_root_sink_v = None
+        else:
+            self.prefix_root_tag = None
+            self.prefix_root_ctrl = None
+            self.prefix_root_mu = None
+            self.prefix_root_sink_k = None
+            self.prefix_root_sink_v = None
 
         self.err_flag = torch.zeros((1,), dtype=torch.int32, device=self.device)
 
@@ -613,6 +835,22 @@ class E8KVCacheSideState:
                 tot += int(t.numel() * t.element_size())
         return tot
 
+    def prefix_root_nbytes(self) -> int:
+        tot = 0
+        for t in (
+            self.prefix_root_tag,
+            self.prefix_root_ctrl,
+            self.prefix_root_mu,
+            self.prefix_root_sink_k,
+            self.prefix_root_sink_v,
+        ):
+            if t is not None:
+                tot += int(t.numel() * t.element_size())
+        return tot
+
+    def total_side_state_nbytes(self) -> int:
+        return self.side_state_nbytes() + self.prefix_root_nbytes()
+
     def reset_side_state(self) -> None:
         self.ctrl.zero_()
         self.ctrl[:, CTRL_RING_LO] = -1
@@ -620,7 +858,21 @@ class E8KVCacheSideState:
         self.ctrl[:, CTRL_OWNED_B0] = -1
         if self.mu_buf is not None:
             self.mu_buf.zero_()
+        if self.prefix_root_tag is not None:
+            self.prefix_root_tag.fill_(-1)
+        if self.prefix_root_ctrl is not None:
+            self.prefix_root_ctrl.zero_()
+        if self.prefix_root_mu is not None:
+            self.prefix_root_mu.zero_()
         self.err_flag.zero_()
+
+    def invalidate_prefix_root(self, b0: int) -> None:
+        if self.max_prefix_roots > 0 and self.prefix_root_tag is not None and b0 >= 0:
+            r_idx = int(b0) % self.max_prefix_roots
+            if int(self.prefix_root_tag[r_idx].item()) == int(b0):
+                self.prefix_root_tag[r_idx] = -1
+                if self.prefix_root_ctrl is not None:
+                    self.prefix_root_ctrl[r_idx, PROOT_FLAGS] = 0
 
     def invalidate_slot(self, req_slot: int) -> None:
         if 0 <= req_slot < self.max_reqs:
@@ -637,6 +889,7 @@ class E8KVCacheSideState:
             int(dst_slot),
             int(dst_epoch),
             self.H_kv,
+            self.head_dim,
             _ptr(self.mu_buf),
             _ptr(self.bf16_sink_k),
             _ptr(self.bf16_sink_v),
@@ -654,12 +907,12 @@ class E8KVCacheSideState:
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
         """
         Stream-keyed flattened split scratch: allocates `prod_cap = max(B * S(B))` (= 792 through
-        c=16 on 188 SMs) -> `13.443 MB` total instead of rectangular `[max_B, H_q, 752, 128]`.
+        c=16 on 188 SMs) -> `13.443 MB` total at `D=128` instead of rectangular `[max_B, H_q, 752, D]`.
         """
         total_splits = ((max(1, int(num_splits)) + 3) // 4) * 4
         need_prod = int(B) * total_splits
         need_qjl = self.mode_id == 1
-        sc = _get_stream_scratch(self.device)
+        sc = _get_stream_scratch(self.device, self.head_dim)
 
         need_alloc = (
             sc["partial_o"] is None
@@ -694,15 +947,15 @@ class E8KVCacheSideState:
             sc["prod_cap"] = target_prod
             sc["need_qjl"] = sc["need_qjl"] or need_qjl
 
-            sc["q_rot_f16"] = torch.empty((target_max_b, target_hq, HEAD_DIM), dtype=torch.float16, device=self.device)
+            sc["q_rot_f16"] = torch.empty((target_max_b, target_hq, self.head_dim), dtype=torch.float16, device=self.device)
             sc["q_qjl_f16"] = (
-                torch.empty((target_max_b, target_hq, HEAD_DIM), dtype=torch.float16, device=self.device)
+                torch.empty((target_max_b, target_hq, self.head_dim), dtype=torch.float16, device=self.device)
                 if sc["need_qjl"]
                 else None
             )
             sc["q_dot_mu"] = torch.empty((target_max_b, target_hq), dtype=torch.float32, device=self.device)
             flat_slots = target_prod * target_hq
-            sc["partial_o"] = torch.empty((flat_slots, HEAD_DIM), dtype=torch.float32, device=self.device)
+            sc["partial_o"] = torch.empty((flat_slots, self.head_dim), dtype=torch.float32, device=self.device)
             sc["partial_m"] = torch.empty((flat_slots,), dtype=torch.float32, device=self.device)
             sc["partial_l"] = torch.empty((flat_slots,), dtype=torch.float32, device=self.device)
 
@@ -724,7 +977,7 @@ class E8KVCacheSideState:
         return q_rot, q_qjl, q_mu, po, pm, pl
 
     def split_scratch_nbytes(self) -> int:
-        sc = _get_stream_scratch(self.device)
+        sc = _get_stream_scratch(self.device, self.head_dim)
         tot = 0
         for k in ("q_rot_f16", "q_qjl_f16", "q_dot_mu", "partial_o", "partial_m", "partial_l"):
             t = sc.get(k)
@@ -733,7 +986,7 @@ class E8KVCacheSideState:
         return tot
 
     def ensure_tok_meta_buffers(self, num_tokens: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        sc = _get_stream_scratch(self.device)
+        sc = _get_stream_scratch(self.device, self.head_dim)
         if num_tokens > sc["max_meta_toks"] or sc["tok_pos"] is None:
             cap = max(sc["max_meta_toks"], num_tokens, 8192)
             sc["max_meta_toks"] = cap
@@ -751,16 +1004,16 @@ class E8KVCacheSideState:
     def ensure_gqa_prefill_scratch(
         self, tile_tokens: int, S_q: int, H_q: int, need_z: bool, need_cen: bool
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor]:
-        sc = _get_stream_scratch(self.device)
+        sc = _get_stream_scratch(self.device, self.head_dim)
         if sc["pf_k_rot"] is None or sc["pf_tile_toks"] < tile_tokens or sc["pf_h_kv"] != self.H_kv:
             sc["pf_tile_toks"] = tile_tokens
             sc["pf_h_kv"] = self.H_kv
-            sc["pf_k_rot"] = torch.empty((self.H_kv, tile_tokens, HEAD_DIM), dtype=torch.bfloat16, device=self.device)
-            sc["pf_v_rot"] = torch.empty((self.H_kv, tile_tokens, HEAD_DIM), dtype=torch.bfloat16, device=self.device)
+            sc["pf_k_rot"] = torch.empty((self.H_kv, tile_tokens, self.head_dim), dtype=torch.bfloat16, device=self.device)
+            sc["pf_v_rot"] = torch.empty((self.H_kv, tile_tokens, self.head_dim), dtype=torch.bfloat16, device=self.device)
             sc["pf_z_scaled"] = None
             sc["pf_is_cen"] = None
         if need_z and (sc["pf_z_scaled"] is None or sc["pf_z_scaled"].shape[1] < tile_tokens):
-            sc["pf_z_scaled"] = torch.empty((self.H_kv, sc["pf_tile_toks"], HEAD_DIM), dtype=torch.bfloat16, device=self.device)
+            sc["pf_z_scaled"] = torch.empty((self.H_kv, sc["pf_tile_toks"], self.head_dim), dtype=torch.bfloat16, device=self.device)
         if need_cen and (sc["pf_is_cen"] is None or sc["pf_is_cen"].shape[1] < tile_tokens):
             sc["pf_is_cen"] = torch.empty((self.H_kv, sc["pf_tile_toks"]), dtype=torch.uint8, device=self.device)
         if sc["pf_acc_o"] is None or sc["pf_acc_sq"] < S_q or sc["pf_acc_hq"] < H_q:
@@ -768,7 +1021,7 @@ class E8KVCacheSideState:
             cap_hq = max(sc["pf_acc_hq"], H_q)
             sc["pf_acc_sq"] = cap_sq
             sc["pf_acc_hq"] = cap_hq
-            sc["pf_acc_o"] = torch.empty((cap_hq, cap_sq, HEAD_DIM), dtype=torch.float32, device=self.device)
+            sc["pf_acc_o"] = torch.empty((cap_hq, cap_sq, self.head_dim), dtype=torch.float32, device=self.device)
             sc["pf_acc_m"] = torch.empty((cap_hq, cap_sq), dtype=torch.float32, device=self.device)
             sc["pf_acc_l"] = torch.empty((cap_hq, cap_sq), dtype=torch.float32, device=self.device)
         return (
@@ -782,10 +1035,10 @@ class E8KVCacheSideState:
         )
 
     def ensure_prefill_scratch(self, tile_tokens: int = 4096) -> Tuple[torch.Tensor, torch.Tensor]:
-        sc = _get_stream_scratch(self.device)
+        sc = _get_stream_scratch(self.device, self.head_dim)
         if sc["legacy_k"] is None or sc["legacy_k"].shape[0] < tile_tokens or sc["legacy_k"].shape[1] != self.H_kv:
-            sc["legacy_k"] = torch.empty((tile_tokens, self.H_kv, HEAD_DIM), dtype=torch.bfloat16, device=self.device)
-            sc["legacy_v"] = torch.empty((tile_tokens, self.H_kv, HEAD_DIM), dtype=torch.bfloat16, device=self.device)
+            sc["legacy_k"] = torch.empty((tile_tokens, self.H_kv, self.head_dim), dtype=torch.bfloat16, device=self.device)
+            sc["legacy_v"] = torch.empty((tile_tokens, self.H_kv, self.head_dim), dtype=torch.bfloat16, device=self.device)
         return sc["legacy_k"], sc["legacy_v"]
 
 
@@ -830,6 +1083,7 @@ def e8_kv_update_ctrl_and_mu(
     state: E8KVCacheSideState,
     slot_mapping: Optional[torch.Tensor] = None,
     block_tables: Optional[torch.Tensor] = None,
+    block_size: int = MU_END_POS,
 ) -> None:
     num_seqs = int(seq_lens.shape[0])
     if num_seqs <= 0:
@@ -837,6 +1091,7 @@ def e8_kv_update_ctrl_and_mu(
     lib, _ = compile_e8_kv_lib()
     stream = int(torch.cuda.current_stream(K_in.device).cuda_stream)
     max_blk = int(block_tables.shape[1]) if block_tables is not None else 0
+    eff_roots = state.max_prefix_roots if (int(block_size) >= MU_END_POS and max_blk > 0) else 0
     lib.e8_kv_update_ctrl_and_mu_launch(
         _ptr(K_in),
         _ptr(slot_mapping),
@@ -849,9 +1104,18 @@ def e8_kv_update_ctrl_and_mu(
         max_blk,
         state.max_reqs,
         state.H_kv,
+        state.head_dim,
         1 if state.enable_mu_centering else 0,
+        eff_roots,
         _ptr(state.mu_buf),
         _ptr(state.ctrl),
+        _ptr(state.bf16_sink_k),
+        _ptr(state.bf16_sink_v),
+        _ptr(state.prefix_root_mu if eff_roots > 0 else None),
+        _ptr(state.prefix_root_sink_k if eff_roots > 0 else None),
+        _ptr(state.prefix_root_sink_v if eff_roots > 0 else None),
+        _ptr(state.prefix_root_ctrl if eff_roots > 0 else None),
+        _ptr(state.prefix_root_tag if eff_roots > 0 else None),
         stream,
     )
 
@@ -872,8 +1136,12 @@ def e8_kv_store(
     num_tokens = int(K_in.shape[0])
     if num_tokens <= 0:
         return
+    assert int(K_in.shape[-1]) == state.head_dim and int(V_in.shape[-1]) == state.head_dim, (
+        f"Expected K/V head_dim={state.head_dim}, got K={int(K_in.shape[-1])}, V={int(V_in.shape[-1])}"
+    )
     assert block_size % BLOCK_SIZE == 0 and block_size >= BLOCK_SIZE
     sub_per_blk = block_size // BLOCK_SIZE
+    eff_roots = state.max_prefix_roots if int(block_size) >= MU_END_POS else 0
     lib, _ = compile_e8_kv_lib()
     stream = int(torch.cuda.current_stream(K_in.device).cuda_stream)
     lib.e8_kv_store_launch(
@@ -898,12 +1166,17 @@ def e8_kv_store(
         _ptr(state.bf16_sink_v),
         _ptr(state.bf16_recent_k),
         _ptr(state.bf16_recent_v),
+        _ptr(state.prefix_root_sink_k if eff_roots > 0 else None),
+        _ptr(state.prefix_root_sink_v if eff_roots > 0 else None),
+        _ptr(state.prefix_root_tag if eff_roots > 0 else None),
         num_tokens,
         state.H_kv,
         int(sub_per_blk),
         state.max_reqs,
+        eff_roots,
         state.center_start_pos,
         int(lsq_iters),
+        state.head_dim,
         stream,
     )
 
@@ -924,17 +1197,29 @@ def e8_kv_flash_decode(
     block_size: int = BLOCK_SIZE,
 ) -> torch.Tensor:
     B, H_q, D = int(Q_in.shape[0]), int(Q_in.shape[1]), int(Q_in.shape[2])
-    assert D == HEAD_DIM, f"Expected D=128, got {D}"
+    assert D == state.head_dim, f"Expected D={state.head_dim}, got {D}"
     assert block_size % BLOCK_SIZE == 0 and block_size >= BLOCK_SIZE
     sub_per_blk = block_size // BLOCK_SIZE
+    if not Q_in.is_contiguous():
+        Q_in = Q_in.contiguous()
+    if not block_tables.is_contiguous():
+        block_tables = block_tables.contiguous()
+    if not seq_lens.is_contiguous():
+        seq_lens = seq_lens.contiguous()
     if out is None:
         out = torch.empty((B, H_q, D), dtype=torch.bfloat16, device=Q_in.device)
+    out_needs_copy = not out.is_contiguous()
+    out_contig = torch.empty((B, H_q, D), dtype=out.dtype, device=out.device) if out_needs_copy else out
     if attn_scale is None:
         attn_scale = 1.0 / math.sqrt(float(D))
     if req_slots is None:
         req_slots = torch.arange(B, dtype=torch.int32, device=Q_in.device) % state.max_reqs
+    elif not req_slots.is_contiguous():
+        req_slots = req_slots.contiguous()
     if req_epochs is None:
         req_epochs = torch.ones((B,), dtype=torch.int32, device=Q_in.device)
+    elif not req_epochs.is_contiguous():
+        req_epochs = req_epochs.contiguous()
     if num_splits is None:
         msl = int(max_seq_len_hint) if max_seq_len_hint is not None else int(block_tables.shape[1] * block_size)
         dev_i = Q_in.device.index if Q_in.device.index is not None else 0
@@ -973,7 +1258,7 @@ def e8_kv_flash_decode(
         _ptr(po),
         _ptr(pm),
         _ptr(pl),
-        _ptr(out),
+        _ptr(out_contig),
         B,
         H_q,
         state.H_kv,
@@ -984,13 +1269,16 @@ def e8_kv_flash_decode(
         max_partial_slots,
         float(attn_scale),
         use_win,
+        state.head_dim,
         stream,
     )
     if rc != 0:
         raise RuntimeError(
-            f"[SubFP4 E8-KV] Flattened split scratch overflow rejected in C ABI: "
-            f"B={B}, H_q={H_q}, num_splits={num_splits}, max_partial_slots={max_partial_slots}"
+            f"[SubFP4 E8-KV] C ABI decode launch rejected (rc={rc}): "
+            f"B={B}, H_q={H_q}, D={D}, num_splits={num_splits}, max_partial_slots={max_partial_slots}"
         )
+    if out_needs_copy:
+        out.copy_(out_contig)
     return out
 
 
@@ -1010,9 +1298,9 @@ def e8_kv_dequant_range(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     sub_per_blk = block_size // BLOCK_SIZE
     if K_out is None:
-        K_out = torch.empty((n_toks, state.H_kv, HEAD_DIM), dtype=torch.bfloat16, device=paged_kv.device)
+        K_out = torch.empty((n_toks, state.H_kv, state.head_dim), dtype=torch.bfloat16, device=paged_kv.device)
     if V_out is None:
-        V_out = torch.empty((n_toks, state.H_kv, HEAD_DIM), dtype=torch.bfloat16, device=paged_kv.device)
+        V_out = torch.empty((n_toks, state.H_kv, state.head_dim), dtype=torch.bfloat16, device=paged_kv.device)
     use_win = 1 if (state.enable_bf16_window if use_bf16_window is None else use_bf16_window) else 0
     lib, _ = compile_e8_kv_lib()
     stream = int(torch.cuda.current_stream(paged_kv.device).cuda_stream)
@@ -1041,22 +1329,31 @@ def e8_kv_dequant_range(
         _ptr(K_out),
         _ptr(V_out),
         use_win,
+        state.head_dim,
         stream,
     )
     return K_out, V_out
+
+
+def e8_kv_rht_bf16(
+    x: torch.Tensor, signs: torch.Tensor, inverse: bool = False, out: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    hd = validate_head_dim(int(x.shape[-1]))
+    assert x.dtype == torch.bfloat16 and x.is_contiguous()
+    if out is None:
+        out = torch.empty_like(x)
+    n_vecs = x.numel() // hd
+    lib, _ = compile_e8_kv_lib()
+    stream = int(torch.cuda.current_stream(x.device).cuda_stream)
+    lib.e8_kv_rht_bf16_launch(_ptr(x), _ptr(signs), _ptr(out), int(n_vecs), 1 if inverse else 0, hd, stream)
+    return out
 
 
 def e8_kv_rht128_bf16(
     x: torch.Tensor, signs: torch.Tensor, inverse: bool = False, out: Optional[torch.Tensor] = None
 ) -> torch.Tensor:
     assert x.shape[-1] == HEAD_DIM and x.dtype == torch.bfloat16 and x.is_contiguous()
-    if out is None:
-        out = torch.empty_like(x)
-    n_vecs = x.numel() // HEAD_DIM
-    lib, _ = compile_e8_kv_lib()
-    stream = int(torch.cuda.current_stream(x.device).cuda_stream)
-    lib.e8_kv_rht128_bf16_launch(_ptr(x), _ptr(signs), _ptr(out), int(n_vecs), 1 if inverse else 0, stream)
-    return out
+    return e8_kv_rht_bf16(x, signs, inverse=inverse, out=out)
 
 
 # =============================================================================
@@ -1225,7 +1522,7 @@ def e8_kv_prefill_attention_single_seq(
     sub_per_blk = block_size // BLOCK_SIZE
     scale_log2 = float(attn_scale) * 1.4426950408889634
     need_z = state.mode_id == 1
-    need_mu = (state.mode_id != 0) and (state.mu_buf is not None) and (0 <= req_slot < state.max_reqs)
+    need_mu = bool(state.enable_mu_centering) and (state.mu_buf is not None) and (0 <= req_slot < state.max_reqs)
 
     if need_mu:
         c_row = state.ctrl[req_slot]
@@ -1236,7 +1533,7 @@ def e8_kv_prefill_attention_single_seq(
         q_dot_mu = torch.empty((1, 1), dtype=torch.float32, device=Q_seq.device)
 
     Q_hnd = Q_seq.transpose(0, 1).contiguous()
-    Q_rot = e8_kv_rht128_bf16(Q_hnd, state.rht_signs_k, inverse=False)
+    Q_rot = e8_kv_rht_bf16(Q_hnd, state.rht_signs_k, inverse=False)
 
     eff_tile = min(max(256, int(tile_tokens)), max(256, T_past))
     k_rot_buf, v_rot_buf, z_buf, cen_buf, acc_o, acc_m, acc_l = state.ensure_gqa_prefill_scratch(
@@ -1249,8 +1546,8 @@ def e8_kv_prefill_attention_single_seq(
     use_win = 1 if state.enable_bf16_window else 0
     has_new = (K_new is not None) and (V_new is not None)
 
-    BLOCK_M = 128 if S_q >= 128 else 64
-    BLOCK_N = 64
+    BLOCK_M = 64 if (D >= 256 or S_q < 128) else 128
+    BLOCK_N = 32 if D >= 256 else 64
     num_warps = 8 if BLOCK_M == 128 else 4
     num_stages = 2
     dummy_cen = torch.empty((1, 1), dtype=torch.uint8, device=Q_seq.device)
@@ -1267,8 +1564,8 @@ def e8_kv_prefill_attention_single_seq(
         is_first_t: bool,
         is_last_t: bool,
     ) -> None:
-        nonlocal BLOCK_M, num_warps, num_stages
-        for attempt in range(2):
+        nonlocal BLOCK_M, BLOCK_N, num_warps, num_stages
+        for attempt in range(3):
             grid = (triton.cdiv(S_q, BLOCK_M), H_q)
             try:
                 _e8_kv_gqa_online_flash_tile_kernel[grid](
@@ -1305,6 +1602,11 @@ def e8_kv_prefill_attention_single_seq(
                     num_warps = 4
                     num_stages = 2
                     continue
+                if attempt <= 1 and BLOCK_N > 32:
+                    BLOCK_N = 32
+                    num_warps = 4
+                    num_stages = 1
+                    continue
                 raise
 
     tile_idx = 0
@@ -1323,7 +1625,7 @@ def e8_kv_prefill_attention_single_seq(
             if ct is not None:
                 ct = cen_buf.view(-1)[: state.H_kv * nt].view(state.H_kv, nt)
 
-        all_cen_tile = bool(need_mu and (t0 >= state.center_start_pos) and ((t0 + nt) <= recent_start))
+        all_cen_tile = bool(need_mu and (t0 >= max(state.center_start_pos, MU_END_POS)) and ((t0 + nt) <= recent_start))
         masked_mu_tile = bool(need_mu and (not all_cen_tile))
 
         lib.e8_kv_dequant_rot_range_launch(
@@ -1351,10 +1653,11 @@ def e8_kv_prefill_attention_single_seq(
             _ptr(zt),
             _ptr(ct if masked_mu_tile else None),
             use_win,
+            state.head_dim,
             stream,
         )
         if need_z and zt is not None and state.qjl_s_bf16 is not None:
-            kt.view(-1, D).addmm_(zt.view(-1, D), state.qjl_s_bf16)
+            kt.view(-1, state.qjl_dim).addmm_(zt.view(-1, state.qjl_dim), state.qjl_s_bf16)
 
         is_first = tile_idx == 0
         is_last = (not has_new) and (tile_idx == n_past_tiles - 1)
@@ -1372,8 +1675,8 @@ def e8_kv_prefill_attention_single_seq(
     if has_new:
         kn_hnd = K_new.transpose(0, 1).contiguous()
         vn_hnd = V_new.transpose(0, 1).contiguous()
-        kn_rot = e8_kv_rht128_bf16(kn_hnd, state.rht_signs_k, inverse=False)
-        vn_rot = e8_kv_rht128_bf16(vn_hnd, state.rht_signs_v, inverse=False)
+        kn_rot = e8_kv_rht_bf16(kn_hnd, state.rht_signs_k, inverse=False)
+        vn_rot = e8_kv_rht_bf16(vn_hnd, state.rht_signs_v, inverse=False)
         _launch_gqa_tile(
             kn_rot, vn_rot, dummy_cen, S_q,
             masked_mu=False,
@@ -1383,7 +1686,7 @@ def e8_kv_prefill_attention_single_seq(
             is_last_t=True,
         )
 
-    return e8_kv_rht128_bf16(out_rot, state.rht_signs_v, inverse=True, out=out_rot)
+    return e8_kv_rht_bf16(out_rot, state.rht_signs_v, inverse=True, out=out_rot)
 
 
 def _e8_kv_prefill_sdpa_fallback(
